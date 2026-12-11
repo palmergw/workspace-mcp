@@ -1,0 +1,8 @@
+# Settings for provision.py. One registry per GitHub organisation that holds knowledge stores.
+github_api: https://ghes.example.com/api/v3
+org: knowledge                       # every store repo lives here; the Apps below are installed on all its repos
+template: knowledge/store-template   # a template repo made from provision/store-template
+service_app_id: 101                  # workspace-mcp's GitHub App: the only pusher to workspaces
+sync_apps:                           # mirror writers, by the name a store's `writer` uses
+  docs-sync: 102
+  backlog-sync: 103

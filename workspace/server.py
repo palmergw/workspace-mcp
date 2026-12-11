@@ -1,0 +1,794 @@
+"""workspace-mcp: the MCP front door to the knowledge stores (git repos of markdown).
+
+Access control lives upstream. An MCP gateway decides who may reach the service and which tools each caller may
+use; every caller the service accepts sees every store. See auth.py for how callers are identified, and
+registry.py for where stores come from. Full reference: ../README.md.
+
+Config (environment):
+  WS_DATA              data dir: clones, search index, git HOME, known_hosts, instance lock. Default /data
+  WS_REGISTRY          store registry: a git URL (url[#branch]) or a local path. See registry.py
+  WS_STORES            name=git-url[#branch];...  stores without a registry (merged with it; the registry wins)
+  WS_INSTANCE          serve only registry entries with this `instance` (default 'default')
+  WS_TOKEN_<NAME>      direct client token; <name> lower-cased, '_' -> '-', is the identity
+  WS_GATEWAY_TOKEN_<NAME>  gateway token; the gateway names the user in WS_USER_HEADER (x-workspace-user)
+                       and may name the client in WS_CLIENT_HEADER (x-workspace-client)
+  WS_JWT_JWKS_URL, WS_JWT_ISSUER, WS_JWT_AUDIENCE   accept gateway-signed JWTs; WS_JWT_USER_CLAIM (sub)
+  WS_GITHUB_APP_ID, WS_GITHUB_APP_KEY_B64, WS_GITHUB_API_URL   git over https with App installation tokens
+  WS_GIT_SSH_KEY_B64[_<STORE>]  git over ssh with a deploy key per store (home)
+  WS_ALLOWED_HOSTS     comma list of Host headers accepted (DNS-rebinding protection). Default: localhost only
+  WS_MAX_CHARS         response cap for read (default 40000)
+  WS_LARGE_FILES       file count from which a store is 'large' (default 2000; calibrate)
+  WS_SYNC_SECONDS      how often to pull every store (default 60)
+  WS_HEALTH_MAX_AGE    seconds since a store's last good sync before /healthz fails (default max(300, 5 x sync))
+  WS_GC_HOURS          hours between `git gc` of each clone (default 24)
+  WS_MUST_MAX_CHARS    size cap for one page's '## Must' section copied into the instructions (default 1500)
+  WS_INSTRUCTIONS_MAX_CHARS  cap for all of it; stores past the cap are summarised (default 12000)
+
+Server instructions = BASE_INSTRUCTIONS + one block per store from its store.yaml (purpose, conventions, rules).
+A 'full' store's block carries the '## Must' sections of its conventions and rules pages; a 'summary' store gets
+one line, and its rules come back with the caller's first read or write there. Rebuilt after every sync and
+write, so a change reaches new clients within WS_SYNC_SECONDS.
+"""
+from __future__ import annotations
+
+import base64, dataclasses, fcntl, json, logging, os, re, secrets, subprocess, threading, time
+from pathlib import Path
+from typing import Callable
+
+import uvicorn
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from starlette.responses import JSONResponse, PlainTextResponse
+
+from .auth import Auth, JwtConfig
+from .registry import GitHubApp, StoreSpec, decode_key, load_registry, parse_ws_stores
+from .store import Identity, Index, Store, StoreError, apply_edit, read_view
+
+log = logging.getLogger("workspace-mcp")
+audit = logging.getLogger("workspace-mcp.audit")
+VERSION = "2.0.0"
+
+BASE_INSTRUCTIONS = """Shared knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
+Stores are git repos of markdown. `stores` lists them with kind (workspace = writable, mirror = read-only),
+protected folders, size class, purpose, and where its conventions and rules live.
+- Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too). One hit per page. Narrow with
+  `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
+  `changed_after`/`changed_before`. With no `stores`, it searches the default ones.
+- Read: `read` a whole file, one section (heading=) or a line range (lines='40-80'). Note the revision.
+- Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
+  revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If the file
+  changed, re-read and redo. `create` adds a file. Never write secret values; name where a secret lives instead.
+- Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
+  `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
+  nothing until they merge it. Give the user the link it returns.
+- Run: on your first write in a task pass a short `run` label (e.g. 'kuma-monitors'); the result returns the
+  run ID (label~abc123). Pass that exact ID as `run` on every later write in the task.
+- Undo your own work: `revert` with `commits` (the ones your writes returned) or `run`. `history` finds others'."""
+
+GUIDANCE_HEADER = """Stores, and what each asks of you. A store's page conventions apply when you write pages there. Its
+operating rules apply whenever you act on the systems or topics it covers (its purpose), whether or not you write
+to it. They add to everything above and never relax it. Each block is copied verbatim from a protected page that
+changes only by reviewed pull request; read that page for the reasons and examples."""
+
+GUIDANCE_KEYS = (("conventions", "Page conventions"), ("rules", "Operating rules"))
+
+
+def store_mode(s: Store, m: dict) -> str:
+    mode = s.instructions or m.get("instructions")
+    return mode if mode in ("full", "summary") else ("full" if default_search(s, m) else "summary")
+
+
+def default_search(s: Store, m: dict) -> bool:
+    if s.default_search is not None:
+        return s.default_search
+    v = m["search"].get("default")
+    return True if v is None else bool(v)
+
+
+def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000
+             ) -> tuple[str, dict[str, dict], dict[str, str]]:
+    """The instruction text, a per-store status for `stores`, and per store the rules text to return on first
+    use. A guidance page is served only from its '## Must' section, which is capped at max_chars; the service
+    never writes guidance pages (they are protected), so no caller can write its own rules."""
+    blocks, status, rules_text = [], {}, {}
+    used = len(BASE_INSTRUCTIONS) + len(GUIDANCE_HEADER)
+    for name, s in stores.items():
+        try:
+            m = s.manifest()
+        except Exception as e:      # a broken store.yaml must not take the other stores' rules down with it
+            log.error("guidance %s: store.yaml: %s", name, e)
+            continue
+        st = {"purpose": str(m.get("purpose") or "").strip()}
+        head = f"- {name} ({m['kind']}{', archived' if s.archived else ''})" + \
+            (f": {st['purpose']}" if st["purpose"] else "")
+        lines, rule_lines = [head], []
+        for key, label in GUIDANCE_KEYS:
+            path = m.get(key)
+            if not path:
+                continue
+            entry, note, body = {"path": str(path), "inlined": False}, "", ""
+            try:
+                rel = str(s.safe(str(path)).relative_to(s.path))
+                if not (s.path / rel).is_file():
+                    note = "page missing"
+                else:
+                    body = s.must_section(rel)
+                    if not body:
+                        note = "page has no '## Must' section"
+                    elif len(body) > max_chars:
+                        note, body = f"'## Must' section is {len(body)} chars, over the {max_chars} limit", ""
+            except StoreError as e:
+                note = str(e)
+            if body:
+                entry["inlined"] = True
+                rule_lines.append(f"  {label} ({rel}):")
+                rule_lines += ["    " + ln if ln.strip() else "" for ln in body.split("\n")]
+            else:
+                entry["note"] = note
+                log.warning("guidance %s: %s %s not served: %s", name, key, path, note)
+                rule_lines.append(f"  {label}: none served ({note}). Ask the store's owners before relying on {path}.")
+            st[key] = entry
+        mode = store_mode(s, m)
+        full = "\n".join(lines + rule_lines)
+        if mode == "full" and used + len(full) > total_max:
+            mode = "summary"
+            st["summarised"] = f"over the {total_max}-char instructions cap"
+            log.warning("guidance %s: summarised, instructions cap %d reached", name, total_max)
+        if mode == "full":
+            block = full
+        else:
+            block = head + ("\n  Its conventions and rules come back with your first read or write there."
+                            if rule_lines else "")
+            if rule_lines:
+                rules_text[name] = "\n".join(rule_lines)
+        st["instructions"] = mode
+        status[name] = st
+        blocks.append(block)
+        used += len(block) + 1
+    text = BASE_INSTRUCTIONS + ("\n\n" + GUIDANCE_HEADER + "\n" + "\n".join(blocks) if blocks else "")
+    return text, status, rules_text
+
+
+RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,55}(~[0-9a-f]{6})?")
+
+
+def run_label(value: str | None) -> str:
+    """A run label or ID as stored in the Run: trailer; refuses anything that could break a trailer line."""
+    if not value:
+        return ""
+    value = value.strip()
+    if not RUN_RE.fullmatch(value):
+        raise StoreError("run must be a short label (letters, digits and . _ : -, up to 56 characters, e.g. "
+                         "'kuma-monitors'), or the run ID a write returned (label~abc123)")
+    return value
+
+
+class Service:
+    def __init__(self, stores: dict[str, Store], auth: Auth | dict[str, str], max_chars: int = 40000,
+                 large_files: int = 2000, must_chars: int = 1500, index_path: str = ":memory:",
+                 instructions_max: int = 12000, health_max_age: float = 300,
+                 make_store: Callable[[StoreSpec], Store] | None = None,
+                 registry: Callable[[], list[StoreSpec]] | None = None):
+        self.stores = stores
+        self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
+        self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
+        self.instructions_max, self.health_max_age = instructions_max, health_max_age
+        self.instructions, self.guidance_status, self.rules_text = BASE_INSTRUCTIONS, {}, {}
+        self.on_instructions = None         # set by build_mcp: pushes new text to the MCP server
+        self.index = Index(index_path)
+        self.make_store, self.registry = make_store, registry
+        self.registry_health: dict = {}
+        self.minted: set[str] = set()       # run IDs issued since start; older ones are found in history
+        self.recent: dict[tuple, tuple[str, float]] = {}   # (author, client, label) -> (run ID, when issued)
+        self.touched: dict[tuple, float] = {}              # (author, client, store) -> when its rules were sent
+        self.mint_lock = threading.Lock()
+        self.calls: dict[tuple[str, str], int] = {}        # (tool, ok|error) -> count, for /metrics
+        self.started = time.time()
+
+    @property
+    def tokens(self) -> dict[str, str]:
+        return self.auth.tokens
+
+    # ---- identity ------------------------------------------------------------------------------
+    def identity(self, ctx: Context) -> Identity:
+        headers = {k.lower(): v for k, v in (ctx.headers or {}).items()}
+        try:
+            caller = self.auth.authenticate(headers)
+        except ValueError as e:
+            raise StoreError(str(e)) from None
+        if not caller:
+            raise StoreError("not authenticated")
+        # Client info: from initialize (2025-era clients) or each request's _meta (2026-07-28); the SDK fills
+        # client_params either way. Sessions exist only for 2025-era clients; 2026 requests carry none.
+        cp = getattr(ctx.session, "client_params", None)
+        info = getattr(cp, "client_info", None)
+        client = caller.client or (headers.get(self.auth.client_header, "").strip() if caller.trusted else "") \
+            or getattr(info, "name", None) or "unknown"
+        if not re.fullmatch(r"[\w.@+\-: /()]{1,100}", client):
+            client = re.sub(r"[^\w.@+\-: /()]", "_", client)[:100] or "unknown"
+        return Identity(name=caller.name, client=client, session=headers.get("mcp-session-id", "")[:100],
+                        run=run_label(headers.get("x-agent-run")) if caller.trusted else "", via=caller.via)
+
+    def resolve_run(self, label: str, who: Identity | None = None, window: float = 60.0) -> str:
+        """Agent labels are not unique (agents reuse them across sessions), so the service issues the run ID:
+        a bare label gets a fresh label~xxxxxx; an ID is kept only if this service issued it, so a guessed
+        or reused-looking ID can't join another session's run. Agents often send several writes at once, all with
+        the bare label, before any ID comes back; the same label from the same author and client within `window`
+        seconds gets the same ID."""
+        label = run_label(label)
+        if "~" in label and (label in self.minted or any(s.history(run=label, limit=1) for s in self.stores.values())):
+            return label
+        base = label.split("~")[0]
+        key = (who.name, who.client, base) if who else None
+        now = time.monotonic()
+        with self.mint_lock:
+            if key and key in self.recent and now - self.recent[key][1] < window:
+                return self.recent[key][0]
+            while True:
+                rid = f"{base}~{secrets.token_hex(3)}"
+                if rid not in self.minted:
+                    self.minted.add(rid)
+                    if key:
+                        self.recent = {k: v for k, v in self.recent.items() if now - v[1] < window}
+                        self.recent[key] = (rid, now)
+                    return rid
+
+    def store(self, name: str) -> Store:
+        s = self.stores.get(name)
+        if not s:
+            raise StoreError(f"no store {name!r}; stores: {sorted(self.stores)}")
+        return s
+
+    # ---- sync ----------------------------------------------------------------------------------
+    def reload_registry(self):
+        """Add, update and drop stores to match the registry. A registry that fails to load changes nothing."""
+        if not (self.registry and self.make_store):
+            return
+        try:
+            specs = {sp.name: sp for sp in self.registry()}
+            self.registry_health.update(ok=time.time(), error="")
+        except Exception as e:
+            self.registry_health.update(failed=time.time(), error=str(e)[:300])
+            log.error("registry: %s", e)
+            return
+        stores = dict(self.stores)
+        for name, sp in specs.items():
+            cur = stores.get(name)
+            if cur and cur.remote == sp.repo and cur.branch == sp.branch:
+                cur.default_search, cur.instructions, cur.archived = sp.default_search, sp.instructions, sp.archived
+            else:
+                if cur:
+                    log.info("registry: %s moved to %s#%s", name, sp.repo, sp.branch)
+                stores[name] = self.make_store(sp)
+        for name in [n for n in stores if n not in specs]:
+            log.info("registry: %s removed; no longer served", name)
+            del stores[name]
+        self.stores = stores
+        self.index.forget(set(stores))
+
+    def sync_all(self, full: bool = False):
+        self.reload_registry()
+        for s in list(self.stores.values()):
+            try:
+                with s.lock:
+                    s.ensure_clone()
+                    s.pull()
+                    self.index.refresh(s, full=full)
+                s.health.update(sync_ok=time.time(), sync_error="")
+            except Exception as e:   # keep serving the other stores
+                s.health.update(sync_failed=time.time(), sync_error=str(e)[:300])
+                log.error("sync %s: %s", s.name, e)
+        self.refresh_guidance()
+
+    def gc_all(self):
+        for s in list(self.stores.values()):
+            try:
+                s.gc()
+            except Exception as e:
+                log.error("gc %s: %s", s.name, e)
+
+    def after_write(self, s: Store):
+        self.index.refresh(s)
+        self.refresh_guidance()
+
+    def refresh_guidance(self):
+        """Rebuild the instructions from the stores' declarations. New clients get the new text on their next
+        initialize or discover; a client already connected keeps what it got."""
+        text, self.guidance_status, self.rules_text = guidance(self.stores, self.must_chars, self.instructions_max)
+        if text != self.instructions:
+            self.instructions = text
+            log.info("instructions rebuilt (%d chars)", len(text))
+            if self.on_instructions:
+                self.on_instructions(text)
+
+    # ---- health --------------------------------------------------------------------------------
+    def health(self) -> tuple[bool, list[str]]:
+        now, problems = time.time(), []
+        for s in self.stores.values():
+            ok = s.health.get("sync_ok", 0)
+            if now - ok > self.health_max_age:
+                problems.append(f"{s.name}: no good sync for {int(now - ok) if ok else 'ever'}"
+                                f"{'s' if ok else ''} ({s.health.get('sync_error') or 'not run'})")
+            if s.health.get("push_failed", 0) > s.health.get("push_ok", 0):
+                problems.append(f"{s.name}: last push failed ({s.health.get('push_error', '')})")
+        if self.registry and now - self.registry_health.get("ok", 0) > self.health_max_age:
+            problems.append(f"registry: not loaded ({self.registry_health.get('error') or 'not run'})")
+        return not problems, problems
+
+    def status(self) -> dict:
+        now = time.time()
+        a = self.auth.describe()      # counts only: /status is open
+        out = {"version": VERSION, "uptime_s": int(now - self.started),
+               "auth": {"direct": len(a["direct"]), "gateways": len(a["gateways"]), "jwt": bool(a["jwt"])},
+               "instructions_chars": len(self.instructions), "stores": {}}
+        for s in self.stores.values():
+            n, size = self.index.stats(s.name)
+            h = s.health
+            out["stores"][s.name] = {
+                "files": n, "bytes": size, "archived": s.archived,
+                "sync_age_s": int(now - h["sync_ok"]) if h.get("sync_ok") else None,
+                "sync_error": h.get("sync_error") or None,
+                "push_age_s": int(now - h["push_ok"]) if h.get("push_ok") else None,
+                "push_failed": bool(h.get("push_failed", 0) > h.get("push_ok", 0))}
+        if self.registry:
+            out["registry"] = {"age_s": int(now - self.registry_health["ok"]) if self.registry_health.get("ok")
+                               else None, "error": self.registry_health.get("error") or None}
+        return out
+
+    def metrics(self) -> str:
+        now, lines = time.time(), []
+
+        def g(name, help_, rows, kind="gauge"):
+            lines.append(f"# HELP {name} {help_}")
+            lines.append(f"# TYPE {name} {kind}")
+            lines.extend(rows)
+        st = list(self.stores.values())
+        g("workspace_up", "1 if /healthz would pass", [f"workspace_up {int(self.health()[0])}"])
+        g("workspace_store_sync_age_seconds", "seconds since the store's last good sync",
+          [f'workspace_store_sync_age_seconds{{store="{s.name}"}} {now - s.health.get("sync_ok", self.started):.0f}'
+           for s in st])
+        g("workspace_store_push_failing", "1 if the store's last push failed",
+          [f'workspace_store_push_failing{{store="{s.name}"}} '
+           f'{int(s.health.get("push_failed", 0) > s.health.get("push_ok", 0))}' for s in st])
+        g("workspace_store_push_races_total", "pushes refused because another writer moved the branch first",
+          [f'workspace_store_push_races_total{{store="{s.name}"}} {s.health.get("push_races", 0)}' for s in st],
+          "counter")
+        g("workspace_store_files", "indexed files", [f'workspace_store_files{{store="{s.name}"}} '
+                                                     f'{self.index.stats(s.name)[0]}' for s in st])
+        g("workspace_tool_calls_total", "tool calls by result",
+          [f'workspace_tool_calls_total{{tool="{t}",result="{r}"}} {n}' for (t, r), n in sorted(self.calls.items())],
+          "counter")
+        g("workspace_instructions_chars", "size of the server instructions",
+          [f"workspace_instructions_chars {len(self.instructions)}"])
+        return "\n".join(lines) + "\n"
+
+    # ---- tools ---------------------------------------------------------------------------------
+    def with_rules(self, who: Identity, s: Store, r: dict, ttl: float = 12 * 3600) -> dict:
+        """A 'summary' store's rules are not in the instructions; send them with the caller's first read or write
+        there (per person and client, again after ttl)."""
+        text = self.rules_text.get(s.name)
+        if text:
+            key, now = (who.name, who.client, s.name), time.time()
+            if now - self.touched.get(key, 0) > ttl:
+                self.touched[key] = now
+                r["store_rules"] = f"Rules of store {s.name} (from protected pages; they apply to this task):\n{text}"
+        return r
+
+    def t_stores(self, who: Identity) -> list[dict]:
+        out = []
+        for s in self.stores.values():
+            try:
+                m = s.manifest()
+            except StoreError as e:                 # one broken store.yaml must not hide the other stores
+                out.append({"store": s.name, "error": str(e), "writable": False})
+                continue
+            n, size = self.index.stats(s.name)
+            out.append({"store": s.name, "kind": m["kind"], "writer": m.get("writer"), "writable": s.writable(),
+                        "archived": s.archived, "default_search": default_search(s, m),
+                        "protected": s.protected_prefixes(m), "page_budget_kb": s.budget_bytes() // 1024,
+                        "files": n, "bytes": size, "size_class": "large" if n >= self.large_files else "small",
+                        **self.guidance_status.get(s.name, {"purpose": str(m.get("purpose") or "").strip()})})
+        return out
+
+    def t_search(self, who, query, stores=None, filters=None, limit=10, path=None, changed_after=None,
+                 changed_before=None):
+        if stores:
+            unknown = [n for n in stores if n not in self.stores]
+            if unknown:
+                raise StoreError(f"no store {', '.join(map(repr, unknown))}; stores: {sorted(self.stores)}")
+            names = list(stores)
+        else:
+            names = []
+            for n, s in self.stores.items():
+                try:
+                    if default_search(s, s.manifest()):
+                        names.append(n)
+                except Exception:
+                    pass
+        demote = {}
+        for n in names:
+            try:
+                d = self.stores[n].manifest()["search"].get("demote")
+                if isinstance(d, dict):
+                    demote[n] = d
+            except Exception:
+                pass
+        return self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote)
+
+    def t_read(self, who, store, path, heading=None, lines=None):
+        s = self.store(store)
+        text, rev = s.read_raw(path)
+        return self.with_rules(who, s, {"store": store, "path": path,
+                                        **read_view(text, rev, heading, lines, self.max_chars)})
+
+    def t_list(self, who, store, prefix=""):
+        self.store(store)
+        return self.index.listing(store, prefix)
+
+    def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
+               propose=False):
+        s = self.store(store)
+        if edits and (old is not None or new is not None):
+            raise StoreError("give old and new, or edits=[...], not both")
+        if not edits:
+            if old is None or new is None:
+                raise StoreError("give old and new (the exact text to replace and its replacement), or "
+                                 "edits=[{old, new}, ...] for several changes")
+            edits = [{"old": old, "new": new, "heading": heading, "lines": lines}]
+        elif heading or lines:
+            raise StoreError("with edits=[...], give heading or lines inside each edit")
+        edits = [e if isinstance(e, dict) else e.model_dump() for e in edits]
+        if propose:
+            def change(text):
+                for i, e in enumerate(edits):
+                    try:
+                        text = apply_edit(text, e.get("old"), e.get("new"), e.get("heading"), e.get("lines"))
+                    except StoreError as err:
+                        raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
+                                         + (" Nothing was saved." if len(edits) > 1 else "")) from None
+                return text
+            return self.with_rules(who, s, s.propose(who, path, change, revision, f"Edit {path}"))
+        r = s.edit(who, path, edits, revision)
+        self.after_write(s)
+        return self.with_rules(who, s, r)
+
+    def t_create(self, who, store, path, content, propose=False):
+        s = self.store(store)
+        content = content if content.endswith("\n") else content + "\n"
+        if propose:
+            return self.with_rules(who, s, s.propose(who, path, lambda _: content, None, f"Create {path}",
+                                                     create=True))
+        r = s.write(who, path, content, None, f"Create {path}", must_not_exist=True)
+        self.after_write(s)
+        return self.with_rules(who, s, r)
+
+    def t_delete(self, who, store, path, revision, propose=False):
+        s = self.store(store)
+        if propose:
+            return s.propose(who, path, lambda _: None, revision, f"Delete {path}")
+        r = s.write(who, path, None, revision, f"Delete {path}")
+        self.after_write(s)
+        return r
+
+    def t_history(self, who, store, path=None, author=None, session=None, limit=20, run=None):
+        return self.store(store).history(path, author, session, max(1, min(limit, 200)), run)
+
+    def t_revert(self, who, store, commit=None, since=None, session=None, commits=None, undo_run=None):
+        s = self.store(store)
+        r = s.revert(who, commit, session, since, commits, undo_run)
+        self.after_write(s)
+        return r
+
+
+class Replacement(BaseModel):
+    """One exact-text replacement inside edit's `edits`."""
+    model_config = ConfigDict(extra="forbid")
+    old: str = Field(description="exact text to replace; must occur once in the scope")
+    new: str = Field(description="replacement text ('' deletes)")
+    heading: str | None = Field(None, description="limit the match to this section")
+    lines: str | None = Field(None, description="limit the match to this line range, e.g. '40-80'")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, v):
+        if isinstance(v, dict):
+            v = dict(v)
+            for alias, real in (("old_string", "old"), ("old_text", "old"), ("new_string", "new"), ("new_text", "new")):
+                if alias in v and real not in v:
+                    v[real] = v.pop(alias)
+        return v
+
+
+def _first(*vals):
+    return next((v for v in vals if v is not None), None)
+
+
+def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
+    sec = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts,
+                                    allowed_origins=[f"https://{h.split(':')[0]}" for h in allowed_hosts])
+    mcp = MCPServer("workspace", instructions=svc.instructions)
+    mcp._ws_transport_security = sec  # read by asgi(): in SDK 2.x transport options are app arguments
+    # SDK 2.3 reads the low-level server's instructions on every initialize and server/discover, so replacing
+    # the attribute reaches new clients without a restart. No public setter exists; a test guards this.
+    svc.on_instructions = lambda text: setattr(mcp._lowlevel_server, "instructions", text)
+
+    def run_tool(ctx, tool, fn, *a, label=None, store=None, path=None, **k):
+        t0, who, r, err = time.monotonic(), None, None, ""
+        try:
+            who = svc.identity(ctx)
+            if label and not who.run:          # a gateway's header (used as is) wins over the agent's label
+                who = dataclasses.replace(who, run=svc.resolve_run(label, who))
+            r = fn(who, *a, **k)
+            if who.run and isinstance(r, dict) and "commit" in r:
+                r["run"] = who.run
+            return r
+        except StoreError as e:
+            err = str(e)
+            raise ToolError(err) from None   # SDK 2.x shows the model only ToolError text
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            log.exception("tool %s failed", tool)
+            raise ToolError(f"internal error in {tool}; the service log has details") from None
+        finally:
+            ok = "error" if err else "ok"
+            svc.calls[(tool, ok)] = svc.calls.get((tool, ok), 0) + 1
+            rec = {"event": "tool", "tool": tool, "ok": not err, "ms": int((time.monotonic() - t0) * 1000),
+                   "user": who.name if who else None, "client": who.client if who else None,
+                   "via": (who.via or None) if who else None, "store": store, "path": path,
+                   "run": (who.run or None) if who else None}
+            if isinstance(r, dict) and r.get("commit"):
+                rec["commit"] = r["commit"]
+            if err:
+                rec["error"] = err[:200]
+            audit.info(json.dumps(rec, separators=(",", ":")))
+
+    @mcp.tool()
+    def stores(ctx: Context) -> dict:
+        """List the stores: kind (workspace = writable, mirror = read-only), whether it is writable, protected
+        folders (changed only by pull request), whether it is searched by default, file count, size class, purpose,
+        and its conventions and rules pages. Small stores may be cloned and grepped; search large ones here."""
+        return {"stores": run_tool(ctx, "stores", svc.t_stores)}
+
+    @mcp.tool()
+    def search(ctx: Context, query: str, stores: list[str] | None = None,
+               filters: dict[str, str | list[str] | dict[str, str]] | None = None, path: str | None = None,
+               changed_after: str | None = None, changed_before: str | None = None, limit: int = 10) -> dict:
+        """Ranked keyword search. Words are OR-ed and ranked by how well a section matches, so plain questions work;
+        use "quoted phrases" for exact sequences. One hit per page: its best section, plus other matching sections
+        in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
+        filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
+        {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
+        commit. Returns store, path, heading, line range, snippet, revision and changed date."""
+        return {"hits": run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
+                                 changed_before)}
+
+    @mcp.tool()
+    def read(ctx: Context, store: str, path: str, heading: str | None = None, lines: str | None = None) -> dict:
+        """Read a file with line numbers: whole, one section (heading='Runbooks', includes its sub-sections), a
+        line range (lines='40-80', '120-' to the end, '-15' the first 15, or '82' for one line), or both (the
+        lines within that section). Returns the revision to pass to edit or delete."""
+        return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, store=store, path=path)
+
+    @mcp.tool(name="list")
+    def list_files(ctx: Context, store: str, prefix: str = "") -> dict:
+        """List files in a store (optionally under a path prefix): path, title, bytes, date last changed."""
+        return {"files": run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None)}
+
+    @mcp.tool()
+    def edit(ctx: Context, store: str, path: str, revision: str, old: str | None = None, new: str | None = None,
+             heading: str | None = None, lines: str | None = None, edits: list[Replacement] | None = None,
+             run: str | None = None, old_string: str | None = None, new_string: str | None = None,
+             old_text: str | None = None, new_text: str | None = None, propose: bool = False) -> dict:
+        """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
+        give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
+        read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
+        lines?}, ...]: applied in order as one commit, and if any fails nothing is saved. `revision` is what read
+        returned; if someone else changed the file since, the edit is refused: re-read and redo. `run`: your
+        task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
+        as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
+        size budget. propose=true: don't change the page; open a pull request with the change for the store's
+        owners (the only way to change a protected page) and return its link."""
+        return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
+                        _first(new, new_string, new_text), revision, heading, lines, edits, propose, label=run,
+                        store=store, path=path)
+
+    @mcp.tool()
+    def create(ctx: Context, store: str, path: str, content: str, run: str | None = None,
+               propose: bool = False) -> dict:
+        """Create a new .md file (refused if it exists). Start with frontmatter (title, type, status, verified)
+        and a '## Status' section if it tracks something that changes. `run`: your task's run ID (or a label on
+        your first write). propose=true: open a pull request instead (needed under a protected folder)."""
+        return run_tool(ctx, "create", svc.t_create, store, path, content, propose, label=run, store=store,
+                        path=path)
+
+    @mcp.tool()
+    def delete(ctx: Context, store: str, path: str, revision: str, run: str | None = None,
+               propose: bool = False) -> dict:
+        """Delete a file you have read (revision from read). It stays in history and can be reverted.
+        propose=true: open a pull request instead."""
+        return run_tool(ctx, "delete", svc.t_delete, store, path, revision, propose, label=run, store=store,
+                        path=path)
+
+    @mcp.tool()
+    def history(ctx: Context, store: str, path: str | None = None, author: str | None = None,
+                run: str | None = None, session: str | None = None, limit: int = 20) -> dict:
+        """Recent commits, newest first: who, which client, when, summary, run ID, session (older clients only).
+        Filter by path, author, run (an ID, or a label to see every run ID issued from it) or session."""
+        return {"commits": run_tool(ctx, "history", svc.t_history, store, path, author, session, limit, run,
+                                    store=store, path=path)}
+
+    @mcp.tool()
+    def revert(ctx: Context, store: str, commits: list[str] | None = None, run: str | None = None,
+               commit: str | None = None, since: str | None = None, session: str | None = None) -> dict:
+        """Undo work as one new commit. Give exactly one of: `commits` (e.g. the ones your writes returned);
+        `run` (every commit of that run ID); `commit` (one); `since` (that commit and every later one by the
+        same author and client, which may include another session's); `session` (older clients). All or nothing:
+        if later edits conflict, nothing changes. Returns the commits undone."""
+        return run_tool(ctx, "revert", svc.t_revert, store, commit, since, session, commits, run, store=store)
+
+    return mcp
+
+
+def livez() -> bool:
+    """The process can still start git (the 2026-12-03 outage was fork exhaustion)."""
+    try:
+        return subprocess.run(["git", "--version"], capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+def asgi(svc: Service, mcp: MCPServer):
+    """The MCP app behind authentication; /livez, /healthz, /status and /metrics are open (LAN-only details)."""
+    inner = mcp.streamable_http_app(json_response=True, transport_security=getattr(mcp, "_ws_transport_security", None),
+                                    host="0.0.0.0")
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http":
+            p = scope["path"]
+            if p == "/livez":
+                ok = livez()
+                return await PlainTextResponse("ok" if ok else "git cannot start",
+                                               status_code=200 if ok else 503)(scope, receive, send)
+            if p == "/healthz":
+                ok, problems = svc.health()
+                return await PlainTextResponse("ok" if ok else "unhealthy\n" + "\n".join(problems),
+                                               status_code=200 if ok else 503)(scope, receive, send)
+            if p == "/status":
+                return await JSONResponse(svc.status())(scope, receive, send)
+            if p == "/metrics":
+                return await PlainTextResponse(svc.metrics(), media_type="text/plain; version=0.0.4")(
+                    scope, receive, send)
+            headers = {k.decode().lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+            try:
+                caller = svc.auth.authenticate(headers)
+            except ValueError as e:
+                return await JSONResponse({"error": str(e)}, status_code=400)(scope, receive, send)
+            if not caller:
+                return await JSONResponse({"error": "unauthorized"}, status_code=401,
+                                          headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+        await inner(scope, receive, send)
+    return app
+
+
+def from_env() -> tuple[Service, list[str]]:
+    data = Path(os.environ.get("WS_DATA", "/data"))
+    (data / "home").mkdir(parents=True, exist_ok=True)
+    os.environ["HOME"] = str(data / "home")
+    keydir = Path(os.environ.get("WS_KEY_DIR", "/tmp"))
+
+    app = None
+    if os.environ.get("WS_GITHUB_APP_ID"):
+        app = GitHubApp(os.environ["WS_GITHUB_APP_ID"], decode_key(os.environ["WS_GITHUB_APP_KEY_B64"]),
+                        os.environ.get("WS_GITHUB_API_URL", "https://api.github.com"))
+
+    def ssh_command(store: str) -> str | None:
+        """Per-store deploy key WS_GIT_SSH_KEY_B64_<STORE> (name upper-cased, - -> _), else WS_GIT_SSH_KEY_B64."""
+        key = os.environ.get("WS_GIT_SSH_KEY_B64_" + store.upper().replace("-", "_")) or \
+            os.environ.get("WS_GIT_SSH_KEY_B64")
+        if not key:
+            return None
+        kf = keydir / f"ws_deploy_key_{store}"
+        kf.write_bytes(base64.b64decode(key))
+        kf.chmod(0o600)
+        return (f"ssh -i {kf} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "
+                f"-o UserKnownHostsFile={data / 'known_hosts'}")
+
+    def make_store(sp: StoreSpec, root: Path = data / "stores") -> Store:
+        https = sp.repo.startswith("https://")
+        return Store(sp.name, root / sp.name, sp.repo, sp.branch,
+                     ssh_command=None if https else ssh_command(sp.name),
+                     token=app.provider(sp.repo) if (https and app) else None,
+                     open_pr=app.pr_opener(sp.repo) if (https and app) else None,
+                     default_search=sp.default_search, instructions=sp.instructions, archived=sp.archived)
+
+    static = {sp.name: sp for sp in parse_ws_stores(os.environ.get("WS_STORES", ""))}
+    instance = os.environ.get("WS_INSTANCE", "default")
+    registry = None
+    src = os.environ.get("WS_REGISTRY", "").strip()
+    if src:
+        if "://" in src or src.startswith("git@"):
+            url, _, branch = src.partition("#")
+            reg_store = make_store(StoreSpec("registry", url, branch or "main"), data)
+
+            def registry():
+                with reg_store.lock:
+                    reg_store.ensure_clone()
+                    reg_store.pull()
+                return mine(load_registry(reg_store.path))
+        else:
+            def registry():
+                return mine(load_registry(Path(src)))
+
+        def mine(specs: list[StoreSpec]) -> list[StoreSpec]:
+            return list({**static, **{s.name: s for s in specs if s.instance == instance}}.values())
+    stores = {} if registry else {name: make_store(sp) for name, sp in static.items()}
+
+    tokens = {k[9:].lower().replace("_", "-"): v for k, v in os.environ.items() if k.startswith("WS_TOKEN_") and v}
+    gateways = {k[17:].lower().replace("_", "-"): v for k, v in os.environ.items()
+                if k.startswith("WS_GATEWAY_TOKEN_") and v}
+    jwt_cfg = None
+    if os.environ.get("WS_JWT_JWKS_URL"):
+        jwt_cfg = JwtConfig(os.environ["WS_JWT_JWKS_URL"], os.environ["WS_JWT_ISSUER"], os.environ["WS_JWT_AUDIENCE"],
+                            os.environ.get("WS_JWT_USER_CLAIM", "sub"), name=os.environ.get("WS_JWT_NAME", "gateway"))
+    try:
+        auth = Auth(tokens, gateways, jwt_cfg, os.environ.get("WS_USER_HEADER", "x-workspace-user").lower(),
+                    os.environ.get("WS_CLIENT_HEADER", "x-workspace-client").lower())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    hosts = [h.strip() for h in os.environ.get("WS_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    hosts += ["localhost:*", "127.0.0.1:*"]
+    period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
+    svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "40000")),
+                  int(os.environ.get("WS_LARGE_FILES", "2000")), int(os.environ.get("WS_MUST_MAX_CHARS", "1500")),
+                  index_path=str(data / "index" / "index.sqlite"),
+                  instructions_max=int(os.environ.get("WS_INSTRUCTIONS_MAX_CHARS", "12000")),
+                  health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
+                  make_store=make_store, registry=registry)
+    return svc, hosts
+
+
+def single_instance(data: Path):
+    """One process per data dir: two would race on the same clones. Scale out by giving each instance its own
+    stores, never by sharing a volume."""
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        fh = open(data / ".lock", "w")
+    except PermissionError:
+        raise SystemExit(f"{data} is not writable by uid {os.getuid()}: give the volume to that user (the image "
+                         f"runs as 65534), or mount a folder the --user you run as owns")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(f"another workspace-mcp holds {data}/.lock")
+    return fh
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    lock = single_instance(Path(os.environ.get("WS_DATA", "/data")))
+    svc, hosts = from_env()
+    t0 = time.monotonic()
+    svc.sync_all()
+    log.info("first sync took %.1fs", time.monotonic() - t0)
+    period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
+    gc_every = float(os.environ.get("WS_GC_HOURS", "24")) * 3600
+
+    def loop():
+        last_gc = time.monotonic()
+        while True:
+            time.sleep(period)
+            svc.sync_all()
+            if time.monotonic() - last_gc > gc_every:
+                svc.gc_all()
+                last_gc = time.monotonic()
+    threading.Thread(target=loop, daemon=True).start()
+    log.info("workspace-mcp %s; stores: %s; auth: %s", VERSION, sorted(svc.stores), svc.auth.describe())
+    uvicorn.run(asgi(svc, build_mcp(svc, hosts)), host="0.0.0.0", port=8080, log_level="warning",
+                proxy_headers=True, forwarded_allow_ips="*")
+    lock.close()
+
+
+if __name__ == "__main__":
+    main()

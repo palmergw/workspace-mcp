@@ -1,0 +1,1121 @@
+"""Tests: a bare repo stands in for GitHub; a second clone plays another writer. Run from app/:
+  uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests
+WS_SLOW=1 adds the 30,000-file index test."""
+import asyncio, dataclasses, json, logging, os, re, socket, subprocess, threading, time
+from pathlib import Path
+
+import httpx2 as httpx
+import pytest
+import uvicorn
+
+from workspace.auth import Auth
+from workspace.server import BASE_INSTRUCTIONS, Service, asgi, build_mcp
+from workspace.store import Identity, Index, Store, StoreError, blob_hash, find_secrets, read_view
+
+AGENT = Identity("agent-test", client="pytest", session="s1")
+OWNER = Identity("owner", client="pytest", session="s2")
+SOMEONE = Identity("someone", client="pytest")
+
+PAGE = """---
+title: "Traefik & forward-auth"
+type: "service"
+status: "running"
+tags: [ingress, tls]
+---
+
+## Status
+
+Running on host-a since 2026-11-01.
+
+## Runbooks
+
+Restart with `docker restart traefik`.
+
+### Certificates
+
+Renewal is automatic. Renewal logs go to stdout.
+
+## Gotchas
+
+Renewal fails if port 80 is closed.
+"""
+
+WS_YAML = "name: ws\nkind: workspace\nprotected: [handbook/]\n"
+
+
+def sh(*a, cwd=None):
+    subprocess.run(a, cwd=cwd, check=True, capture_output=True)
+
+
+def commit_all(repo, msg="m"):
+    sh("git", "-c", "user.name=s", "-c", "user.email=s@x", "add", "-A", cwd=repo)
+    sh("git", "-c", "user.name=s", "-c", "user.email=s@x", "commit", "-q", "-m", msg, cwd=repo)
+
+
+@pytest.fixture
+def env(tmp_path):
+    bare = tmp_path / "remote.git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(bare))
+    seed = tmp_path / "seed"
+    sh("git", "clone", "-q", str(bare), str(seed))
+    (seed / "store.yaml").write_text(WS_YAML)
+    (seed / "handbook").mkdir()
+    (seed / "handbook/rules.md").write_text("# Rules\n\nAgents may not loosen these.\n")
+    (seed / "notes").mkdir()
+    (seed / "notes/traefik.md").write_text(PAGE)
+    (seed / "notes/mqtt.md").write_text('---\ntitle: "MQTT broker"\nstatus: "running"\nverified: "2026-11-20"\n'
+                                          '---\n\n## Status\n\n'
+                                          "Mosquitto listens on 1883 behind the ingress VIP. The router must "
+                                          "never forward 1883 to the internet.\n")
+    for k, v in {"user.name": "seed", "user.email": "seed@x"}.items():
+        sh("git", "config", k, v, cwd=seed)
+    sh("git", "add", "-A", cwd=seed)
+    sh("git", "commit", "-q", "-m", "seed", cwd=seed)
+    sh("git", "push", "-q", "origin", "main", cwd=seed)
+    mirror = tmp_path / "mirror"
+    sh("git", "init", "-q", "-b", "main", str(mirror))
+    (mirror / "store.yaml").write_text("name: docs\nkind: mirror\n")
+    (mirror / "a.md").write_text("# Docs\n\nRead-only mirror page about backups.\n")
+    commit_all(mirror)
+    ws = Store("ws", tmp_path / "svc" / "ws", str(bare))
+    ws.ensure_clone()
+    docs = Store("docs", mirror, None)
+    auth = Auth(tokens={"agent-test": "tok-agent", "owner": "tok-owner"}, gateways={"gw": "tok-gw"})
+    svc = Service({"ws": ws, "docs": docs}, auth, max_chars=400)
+    svc.sync_all(full=True)
+    return {"svc": svc, "ws": ws, "seed": seed, "bare": bare, "mirror": mirror, "docs": docs, "tmp": tmp_path}
+
+
+def rev(store, path):
+    return store.read_raw(path)[1]
+
+
+def remote_log(bare, fmt="%an|%(trailers:key=Client,valueonly,separator=%x2c)|%s"):
+    return subprocess.run(["git", "--git-dir", str(bare), "log", f"--format={fmt}"], capture_output=True,
+                          text=True).stdout.strip().split("\n")
+
+
+def push_owner_change(env, files: dict[str, str | None]):
+    """What owners do for store.yaml and protected pages: commit straight to the repo (a merged pull request)."""
+    seed = env["seed"]
+    sh("git", "pull", "-q", "origin", "main", cwd=seed)
+    for rel, text in files.items():
+        if text is None:
+            (seed / rel).unlink()
+            continue
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_text(text)
+    sh("git", "add", "-A", cwd=seed)
+    sh("git", "commit", "-q", "-m", "owner change", cwd=seed)
+    sh("git", "push", "-q", "origin", "main", cwd=seed)
+    env["svc"].sync_all()
+
+
+# ---- writes --------------------------------------------------------------------------------------------------
+
+def test_edit_commits_as_caller_and_pushes(env):
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_edit(AGENT, "ws", "notes/traefik.md", "since 2026-11-01", "since 2026-11-02",
+                   rev(ws, "notes/traefik.md"))
+    assert r["revision"] == rev(ws, "notes/traefik.md") and set(r) == {"path", "revision", "commit"}
+    assert remote_log(env["bare"])[0].startswith("agent-test|pytest|Edit notes/traefik.md")
+
+
+def test_stale_revision_refused_without_echoing_the_current_one(env):
+    svc, ws = env["svc"], env["ws"]
+    old = rev(ws, "notes/traefik.md")
+    svc.t_edit(OWNER, "ws", "notes/traefik.md", "host-a", "host-b", old)
+    with pytest.raises(StoreError, match=r"changed since you read it \(changed by owner\)\. Read it again") as e:
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", old)
+    assert rev(ws, "notes/traefik.md") not in str(e.value)
+    with pytest.raises(StoreError, match="changed since you read it"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", "PLACEHOLDER")
+
+
+def test_change_by_another_writer_is_seen_before_the_check(env):
+    svc, ws, seed = env["svc"], env["ws"], env["seed"]
+    old = rev(ws, "notes/traefik.md")
+    p = seed / "notes/traefik.md"
+    p.write_text(p.read_text().replace("host-a", "elsewhere"))
+    sh("git", "commit", "-qam", "other writer", cwd=seed)
+    sh("git", "push", "-q", "origin", "main", cwd=seed)
+    with pytest.raises(StoreError, match="changed since you read it"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", old)
+
+
+def test_own_run_may_edit_from_a_revision_it_made_stale(env):
+    """Agents send several edits to one page at once; the second carries the revision the first made stale."""
+    svc, ws = env["svc"], env["ws"]
+    me = Identity("agent-test", "claude-code", run="tidy~aaaaaa")
+    r0 = rev(ws, "notes/traefik.md")
+    svc.t_edit(me, "ws", "notes/traefik.md", "host-a", "host-b", r0)
+    svc.t_edit(me, "ws", "notes/traefik.md", "docker restart", "docker compose restart", r0)   # same r0
+    text = ws.read_raw("notes/traefik.md")[0]
+    assert "host-b" in text and "docker compose restart" in text
+    with pytest.raises(StoreError, match="found 0 times"):              # old text must still match
+        svc.t_edit(me, "ws", "notes/traefik.md", "host-a", "x", r0)
+    with pytest.raises(StoreError, match="changed since"):              # no run: no exception
+        svc.t_edit(dataclasses.replace(me, run=""), "ws", "notes/traefik.md", "Renewal fails", "Fails", r0)
+    svc.t_edit(OWNER, "ws", "notes/traefik.md", "Gotchas", "Gotchas and fixes", rev(ws, "notes/traefik.md"))
+    with pytest.raises(StoreError, match=r"changed by owner"):           # someone else in between: re-read
+        svc.t_edit(me, "ws", "notes/traefik.md", "Renewal fails", "Fails", r0)
+
+
+def test_edits_apply_together_or_not_at_all(env):
+    svc, ws = env["svc"], env["ws"]
+    p, r0 = "notes/traefik.md", rev(ws, "notes/traefik.md")
+    before = ws.head()
+    with pytest.raises(StoreError, match=r"edit 2 of 2: old text found 0 times.*Nothing was saved"):
+        svc.t_edit(AGENT, "ws", p, edits=[{"old": "host-a", "new": "host-b"}, {"old": "nope", "new": "x"}],
+                   revision=r0)
+    assert ws.head() == before
+    r = svc.t_edit(AGENT, "ws", p, revision=r0, edits=[
+        {"old": "host-a", "new": "host-b"},
+        {"old": "Renewal", "new": "Renew", "heading": "Gotchas"},
+        {"old": "host-b", "new": "apps-2"}])                    # each sees the text the previous left
+    text = ws.read_raw(p)[0]
+    assert "apps-2" in text and "Renew fails" in text and "Renewal is automatic" in text
+    assert ws.head().startswith(r["commit"])
+    assert len(remote_log(env["bare"], "%H")) == 2                      # seed + one commit
+    with pytest.raises(StoreError, match="not both"):
+        svc.t_edit(AGENT, "ws", p, "a", "b", rev(ws, p), edits=[{"old": "a", "new": "b"}])
+    with pytest.raises(StoreError, match="give old and new"):
+        svc.t_edit(AGENT, "ws", p, "a", None, rev(ws, p))
+
+
+def test_match_must_be_unique_heading_narrows(env):
+    svc, ws = env["svc"], env["ws"]
+    r0 = rev(ws, "notes/traefik.md")
+    with pytest.raises(StoreError, match="found 3 times"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Renewal", "Renew", r0)
+    with pytest.raises(StoreError, match="found 0 times"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "nothing like this", "x", r0)
+    svc.t_edit(AGENT, "ws", "notes/traefik.md", "Renewal", "Renew", r0, heading="Gotchas")
+    text = ws.read_raw("notes/traefik.md")[0]
+    assert "Renew fails if port 80" in text and "Renewal is automatic" in text
+
+
+def test_lines_scope_edits_one_of_two_identical_blocks(env):
+    svc, ws = env["svc"], env["ws"]
+    twin = "# Hosts\n\n## Backup\n\nRuns nightly.\n\n## Backup\n\nRuns nightly.\n"
+    svc.t_create(AGENT, "ws", "notes/twin.md", twin)
+    r0 = rev(ws, "notes/twin.md")
+    with pytest.raises(StoreError, match="appears 2 times, at lines 3, 7; give lines="):
+        svc.t_edit(AGENT, "ws", "notes/twin.md", "Runs nightly.", "Runs hourly.", r0, heading="Backup")
+    with pytest.raises(StoreError, match="found 2 times in the file.*lines="):
+        svc.t_edit(AGENT, "ws", "notes/twin.md", "Runs nightly.", "Runs hourly.", r0)
+    with pytest.raises(StoreError, match="found 0 times in lines 3-5"):
+        svc.t_edit(AGENT, "ws", "notes/twin.md", "Runs hourly.", "x", r0, lines="3-5")
+    for bad in ("x", "9-3", "40-", "-"):
+        with pytest.raises(StoreError):
+            svc.t_edit(AGENT, "ws", "notes/twin.md", "Runs nightly.", "x", r0, lines=bad)
+    svc.t_edit(AGENT, "ws", "notes/twin.md", "Runs nightly.", "Runs hourly.", r0, lines="7-")
+    assert ws.read_raw("notes/twin.md")[0] == twin.replace("Runs nightly.\n", "Runs hourly.\n").replace(
+        "Runs hourly.", "Runs nightly.", 1)
+    r1 = rev(ws, "notes/twin.md")
+    svc.t_edit(AGENT, "ws", "notes/twin.md", "## Backup\n\nRuns nightly.", "## Backup\n\nRuns daily.", r1,
+               lines="-5")                                                   # '-5': the first five lines
+    assert ws.read_raw("notes/twin.md")[0] == "# Hosts\n\n## Backup\n\nRuns daily.\n\n## Backup\n\nRuns hourly.\n"
+
+
+def test_heading_with_lines_means_lines_within_the_section(env):
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_read(AGENT, "ws", "notes/traefik.md", heading="Runbooks", lines="1-14")
+    assert r["lines"] == "12-14" and "Restart with" in r["text"]
+    with pytest.raises(StoreError, match="outside section"):
+        svc.t_read(AGENT, "ws", "notes/traefik.md", heading="Gotchas", lines="1-5")
+    svc.t_edit(AGENT, "ws", "notes/traefik.md", "Renewal is", "Renew is", rev(ws, "notes/traefik.md"),
+               heading="Runbooks", lines="17-18")
+    assert "Renew is automatic" in ws.read_raw("notes/traefik.md")[0]
+
+
+def test_protected_pages_and_mirrors_refuse_every_caller(env):
+    svc, ws = env["svc"], env["ws"]
+    r0 = rev(ws, "handbook/rules.md")
+    for who in (AGENT, OWNER, SOMEONE):
+        with pytest.raises(StoreError, match="protected in store ws: it changes only by a reviewed pull request"):
+            svc.t_edit(who, "ws", "handbook/rules.md", "may not", "may", r0)
+    with pytest.raises(StoreError, match="protected"):
+        svc.t_create(AGENT, "ws", "handbook/new.md", "x")
+    with pytest.raises(StoreError, match="protected"):
+        svc.t_delete(AGENT, "ws", "handbook/rules.md", r0)
+    with pytest.raises(StoreError, match="mirror; mirrors are written only by their sync job"):
+        svc.t_create(AGENT, "docs", "b.md", "x")
+    # an owner's change to a protected page can't be undone through the service either
+    push_owner_change(env, {"handbook/rules.md": "# Rules\n\nAgents must not loosen these.\n"})
+    owner_commit = ws.head()[:12]
+    with pytest.raises(StoreError, match="would change protected files"):
+        svc.t_revert(AGENT, "ws", commit=owner_commit)
+    assert "must not" in ws.read_raw("handbook/rules.md")[0]
+    st = {s["store"]: s for s in svc.t_stores(AGENT)}
+    assert st["ws"]["protected"] == ["handbook/"] and st["ws"]["writable"] and not st["docs"]["writable"]
+
+
+def git_bare(bare, *a):
+    return subprocess.run(["git", "--git-dir", str(bare), *a], capture_output=True, text=True).stdout.strip()
+
+
+def test_propose_changes_protected_pages_by_pull_request(env):
+    svc, ws, bare = env["svc"], env["ws"], env["bare"]
+    r0, main0 = rev(ws, "handbook/rules.md"), ws.head()
+    with pytest.raises(StoreError, match="propose=true"):
+        svc.t_edit(AGENT, "ws", "handbook/rules.md", "may not", "must never", r0)
+    who = dataclasses.replace(AGENT, run="hb~abc123")
+    r = svc.t_edit(who, "ws", "handbook/rules.md", "may not", "must never", r0, propose=True)
+    assert r["proposed"] and not r["applied"] and r["branch"] == "propose/hb-abc123" and "Not applied" in r["note"]
+    assert "open_pull_request" not in r and "pull_request" not in r          # a local remote has no web page
+    # the store's branch is untouched; the proposal is a pushed branch, attributed like any write
+    assert ws.head() == main0 == git_bare(bare, "rev-parse", "main") and "may not" in ws.read_raw("handbook/rules.md")[0]
+    assert "must never" in git_bare(bare, "show", "propose/hb-abc123:handbook/rules.md")
+    assert git_bare(bare, "log", "-1", "--format=%an|%(trailers:key=Run,valueonly,separator=%x2c)|%s", "propose/hb-abc123") == \
+        "agent-test|hb~abc123|Propose: Edit handbook/rules.md"
+    # later proposals in the run stack on the same branch; a revision read from the branch is accepted
+    svc.t_create(who, "ws", "handbook/new.md", "# New rule\n", propose=True)
+    svc.t_edit(who, "ws", "handbook/rules.md", "must never", "must not ever", r["revision"], propose=True)
+    assert git_bare(bare, "rev-list", "--count", "main..propose/hb-abc123") == "3"
+    assert git_bare(bare, "show", "propose/hb-abc123:handbook/new.md") == "# New rule"
+    with pytest.raises(StoreError, match="already exists on the proposal branch"):
+        svc.t_create(who, "ws", "handbook/new.md", "# Again\n", propose=True)
+    with pytest.raises(StoreError, match="changed since you read it"):
+        svc.t_edit(who, "ws", "handbook/rules.md", "Rules", "Rulez", "0" * 40, propose=True)
+    with pytest.raises(StoreError, match="secret"):
+        svc.t_edit(who, "ws", "handbook/rules.md", "# Rules", "# Rules\n\napi_key = 'sk-ant-api03-" + "x" * 90 + "'",
+                   r0, propose=True)
+    with pytest.raises(StoreError, match="mirror"):
+        svc.t_create(who, "docs", "b.md", "x", propose=True)
+    # any page may be proposed, not only protected ones; without a run each proposal gets its own branch
+    a = svc.t_delete(SOMEONE, "ws", "notes/mqtt.md", rev(ws, "notes/mqtt.md"), propose=True)
+    b = svc.t_edit(SOMEONE, "ws", "notes/traefik.md", "host-a", "host-c", rev(ws, "notes/traefik.md"),
+                   propose=True)
+    assert a["branch"] != b["branch"] and a["branch"].startswith("propose/someone-")
+    assert ws.read_raw("notes/mqtt.md") and git_bare(bare, "rev-parse", "main") == main0
+
+
+def test_propose_opens_the_pull_request_or_links_to_it(env):
+    ws, calls = env["ws"], []
+    ws.open_pr = lambda head, base, title, body: calls.append((head, base, title, body)) or "https://gh/o/r/pull/7"
+    r = env["svc"].t_edit(dataclasses.replace(OWNER, run="fix~000001"), "ws", "handbook/rules.md", "may not",
+                          "must not", rev(ws, "handbook/rules.md"), propose=True)
+    assert r["pull_request"] == "https://gh/o/r/pull/7" and "open_pull_request" not in r
+    assert calls[0][:3] == ("propose/fix-000001", "main", "Proposal: Edit handbook/rules.md") and "owner" in calls[0][3]
+    for remote, web in [("ssh://git@ssh.github.com:443/acme/kb.git", "https://github.com/acme/kb"),
+                        ("git@github.com:o/r.git", "https://github.com/o/r"),
+                        ("https://ghes.example.com/knowledge/kw-a.git", "https://ghes.example.com/knowledge/kw-a"),
+                        ("/srv/remote.git", None), ("file:///srv/r.git", None)]:
+        assert Store("x", env["tmp"], remote).web_url() == web
+
+
+def test_github_app_opens_one_pull_request_per_branch():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from workspace.registry import GitHubApp
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    seen, prs = [], []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self): self._go()
+        def do_POST(self): self._go()
+        def _go(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
+            seen.append((self.command, self.path.split("?")[0], self.headers["Authorization"], body))
+            if self.path.endswith("/installation"):
+                out = {"id": 5}
+            elif self.path.endswith("/access_tokens"):
+                out = {"token": "ghs_x", "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                     time.gmtime(time.time() + 3600))}
+            elif self.command == "GET":
+                out = prs
+            else:
+                prs.append({"html_url": "https://ghes/o/r/pull/1"})
+                out = prs[-1]
+            data = json.dumps(out).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers()
+            self.wfile.write(data)
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    app = GitHubApp("1", pem, f"http://127.0.0.1:{srv.server_port}")
+    opener = app.pr_opener("https://ghes/o/r.git")
+    assert opener("propose/a", "main", "T", "B") == opener("propose/a", "main", "T", "B") == "https://ghes/o/r/pull/1"
+    pr_calls = [c for c in seen if "/pulls" in c[1]]
+    assert [c[0] for c in pr_calls] == ["GET", "POST", "GET"] and all(c[2] == "Bearer ghs_x" for c in pr_calls)
+    assert pr_calls[1][3] == {"title": "T", "head": "propose/a", "base": "main", "body": "B"}
+    srv.shutdown()
+
+
+def test_legacy_access_paths_still_protect_their_folders(env):
+    push_owner_change(env, {"store.yaml": "name: ws\nkind: workspace\naccess:\n  read: [owner, agents]\n"
+                                          "  write: [owner, agents]\n  paths:\n    ops/:\n      write: [owner]\n"})
+    svc, ws = env["svc"], env["ws"]
+    assert ws.protected_prefixes() == ["handbook/", "ops/"]
+    with pytest.raises(StoreError, match="protected"):
+        svc.t_create(OWNER, "ws", "ops/x.md", "# X\n")
+    svc.t_create(SOMEONE, "ws", "notes/x.md", "# X\n")      # access lists no longer decide anything
+
+
+def test_every_caller_sees_every_store(env):
+    svc = env["svc"]
+    assert [s["store"] for s in svc.t_stores(SOMEONE)] == ["ws", "docs"]
+    assert svc.t_read(SOMEONE, "ws", "notes/mqtt.md")["text"]
+    with pytest.raises(StoreError, match="bad path"):
+        svc.t_read(AGENT, "ws", "../../etc/passwd.md")
+    with pytest.raises(StoreError, match="no store 'nope'"):
+        svc.t_read(AGENT, "nope", "a.md")
+
+
+def test_symlinks_are_never_followed_or_indexed(env, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOKEN=hunter2-zebrafish\n")
+    m = env["mirror"]
+    os.symlink(secret, m / "leak.md")
+    os.symlink(tmp_path, m / "dir")                      # a folder link: dir/secret.md would escape too
+    (tmp_path / "secret.md").write_text("# zebrafish\n")
+    commit_all(m, "links")
+    svc, docs = env["svc"], env["docs"]
+    svc.sync_all()
+    for p in ("leak.md", "dir/secret.md"):
+        with pytest.raises(StoreError, match="symlink"):
+            svc.t_read(AGENT, "docs", p)
+    assert svc.t_search(AGENT, "zebrafish hunter2") == []
+    assert [f["path"] for f in svc.t_list(AGENT, "docs")] == ["a.md"]
+    # the service's own clones check symlinks out as plain files (core.symlinks=false)
+    seed = env["seed"]
+    sh("git", "pull", "-q", cwd=seed)
+    os.symlink(secret, seed / "notes/leak.md")
+    sh("git", "add", "-A", cwd=seed)
+    sh("git", "commit", "-q", "-m", "link", cwd=seed)
+    sh("git", "push", "-q", "origin", "main", cwd=seed)
+    svc.sync_all()
+    ws = env["ws"]
+    assert not (ws.path / "notes/leak.md").is_symlink()
+    assert "hunter2" not in (ws.path / "notes/leak.md").read_text()
+    assert "notes/leak.md" not in ws.files()
+
+
+def test_secrets_are_refused_on_write(env):
+    svc, ws = env["svc"], env["ws"]
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    with pytest.raises(StoreError, match=r"looks like it holds a secret \(AWS access key\)"):
+        svc.t_create(AGENT, "ws", "notes/aws.md", f"# AWS\n\nkey {key}\n")
+    with pytest.raises(StoreError, match="private key"):
+        svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "-----BEGIN OPENSSH PRIVATE KEY-----",
+                   rev(ws, "notes/mqtt.md"))
+    # a secret that is already on a page (pushed directly) doesn't block an unrelated edit
+    push_owner_change(env, {"notes/old.md": f"# Old\n\nkey {key}\n\nStatus: fine.\n"})
+    svc.t_edit(AGENT, "ws", "notes/old.md", "fine", "ok", rev(ws, "notes/old.md"))
+    assert find_secrets("token: ${KUMA_TOKEN}\npassword: <in the vault at team/x/PASSWORD>\n") == []
+    assert find_secrets("api_key = 9fQ2xLr7Tz8KpW3mN6bV1cY4") == ["assigned secret"]
+    assert find_secrets("see https://user:" + "s3cretpass@db.example.com/x") == ["URL with a password"]
+    assert find_secrets("ghp_" + "a" * 36) == ["GitHub token"]
+
+
+def test_size_budget_warning(env):
+    svc, ws = env["svc"], env["ws"]
+    push_owner_change(env, {"store.yaml": WS_YAML + "page_budget_kb: 1\n"})
+    r = svc.t_create(AGENT, "ws", "notes/big.md", "# Big\n\n" + "words and more words\n" * 80)
+    assert "over the store's 1 KB budget: move history or logs to notes/big-log.md" in r["warning"]
+    assert "warning" not in svc.t_create(AGENT, "ws", "notes/small.md", "# Small\n")
+
+
+# ---- undo ----------------------------------------------------------------------------------------------------
+
+def test_revert_since_takes_later_commits_by_same_author_and_client(env):
+    svc, ws = env["svc"], env["ws"]
+    p = "notes/mqtt.md"
+    mine = Identity("agent-test", client="claude-code")
+    other_client = Identity("agent-test", client="copilot")
+    first = svc.t_edit(mine, "ws", p, "Mosquitto", "Mosquitto (a)", rev(ws, p))["commit"]
+    svc.t_create(other_client, "ws", "notes/other.md", "# Other\n")
+    svc.t_create(OWNER, "ws", "notes/owner.md", "# Owner\n")
+    svc.t_edit(mine, "ws", p, "listens on 1883", "listens on 1884", rev(ws, p))
+    r = svc.t_revert(OWNER, "ws", since=first)
+    assert len(r["reverted"]) == 2 and r["reverted"][-1] == first[:12]
+    assert "Mosquitto listens on 1883" in ws.read_raw(p)[0]
+    assert ws.read_raw("notes/other.md")[0] and ws.read_raw("notes/owner.md")[0]   # others' work stays
+    with pytest.raises(StoreError, match="exactly one"):
+        svc.t_revert(OWNER, "ws", commit=first, since=first)
+    with pytest.raises(StoreError, match="no commit"):
+        svc.t_revert(OWNER, "ws", since="deadbeef")
+
+
+def test_run_labels_and_exact_revert(env):
+    """Two overlapping sessions with the same token and client: undo one without touching the other."""
+    svc, ws = env["svc"], env["ws"]
+    a = Identity("agent-test", client="claude-code", run="task-a~aaaaaa")
+    b = Identity("agent-test", client="claude-code", run="task-b~bbbbbb")
+    p = "notes/mqtt.md"
+    a1 = svc.t_edit(a, "ws", p, "Mosquitto", "Mosquitto (a1)", rev(ws, p))["commit"]
+    b1 = svc.t_create(b, "ws", "notes/b.md", "# B\n")["commit"]
+    a2 = svc.t_create(a, "ws", "notes/a.md", "# A\n")["commit"]
+    b2 = svc.t_edit(b, "ws", "notes/b.md", "# B", "# B2", rev(ws, "notes/b.md"))["commit"]
+    assert [h["commit"] for h in svc.t_history(OWNER, "ws", run="task-a")] == [a2, a1]          # label finds its IDs
+    assert svc.t_history(OWNER, "ws", limit=1)[0]["run"] == "task-b~bbbbbb"
+    with pytest.raises(StoreError, match="give the run ID, not the label: task-a~aaaaaa"):
+        svc.t_revert(a, "ws", undo_run="task-a")
+    r = svc.t_revert(a, "ws", undo_run="task-a~aaaaaa")
+    assert r["reverted"] == [a2, a1]
+    assert "Mosquitto listens" in ws.read_raw(p)[0] and ws.read_raw("notes/b.md")[0] == "# B2\n"
+    assert not (ws.path / "notes/a.md").exists()
+    assert svc.t_history(OWNER, "ws", limit=1)[0]["run"] == ""          # the revert itself is unlabelled
+    r = svc.t_revert(b, "ws", commits=[b1, b2])                        # any order in, newest first out
+    assert r["reverted"] == [b2, b1] and not (ws.path / "notes/b.md").exists()
+    with pytest.raises(StoreError, match="exactly one"):
+        svc.t_revert(a, "ws", commits=[a1], undo_run="task-a~aaaaaa")
+    with pytest.raises(StoreError, match="no commits from run"):
+        svc.t_revert(a, "ws", undo_run="nope~000000")
+    with pytest.raises(StoreError, match="no commit"):
+        svc.t_revert(a, "ws", commits=["deadbeef"])
+
+
+def test_revert_conflict_changes_nothing(env):
+    svc, ws = env["svc"], env["ws"]
+    p = "notes/mqtt.md"
+    mine = svc.t_edit(Identity("agent-test", "x", run="r1~111111"), "ws", p, "Mosquitto", "Mosquitto X",
+                      rev(ws, p))["commit"]
+    svc.t_edit(OWNER, "ws", p, "Mosquitto X", "Mosquitto Y", rev(ws, p))
+    before = ws.head()
+    with pytest.raises(StoreError, match="nothing was changed"):
+        svc.t_revert(OWNER, "ws", commits=[mine])
+    assert ws.head() == before and "Mosquitto Y" in ws.read_raw(p)[0]
+
+
+def test_service_issues_unique_run_ids(env):
+    svc, ws = env["svc"], env["ws"]
+    a = svc.resolve_run("kuma-count-41")
+    b = svc.resolve_run("kuma-count-41")                     # another session, same label
+    assert a != b and a.startswith("kuma-count-41~") and b.startswith("kuma-count-41~")
+    assert svc.resolve_run(a) == a                           # an issued ID is kept
+    forged = svc.resolve_run("kuma-count-41~7c2e00")          # looks like an ID, never issued
+    assert forged != "kuma-count-41~7c2e00" and forged.startswith("kuma-count-41~")
+    svc.t_create(dataclasses.replace(AGENT, run=a), "ws", "notes/k.md", "# K\n")
+    svc2 = Service(svc.stores, svc.auth)                     # after a restart: found in history
+    assert svc2.resolve_run(a) == a
+    me, other = Identity("agent-test", "claude-code"), Identity("agent-test", "copilot")
+    x = svc.resolve_run("nas-backup", me)
+    assert svc.resolve_run("nas-backup", me) == x and svc.resolve_run("nas-backup", other) != x
+    assert svc.resolve_run("nas-backup", me, window=0) != x    # a later session gets its own
+
+
+@pytest.mark.parametrize("bad", ["", "has space", "x" * 57, "line\nInjected: 1", "-lead", "a~zz", "a~1234567"])
+def test_run_label_validation(bad):
+    from workspace.server import run_label
+    if bad == "":
+        assert run_label(bad) == ""
+    else:
+        with pytest.raises(StoreError):
+            run_label(bad)
+
+
+def test_every_remote_git_call_uses_the_store_key(env, monkeypatch):
+    import workspace.store as st
+    svc, ws = env["svc"], env["ws"]
+    ws.ssh_command = "ssh -o MarkerForTest=yes"     # local remote, so ssh never runs; only the env is checked
+    seen, real = [], st.subprocess.run
+    def spy(cmd, *a, **kw):
+        if any(x in cmd for x in ("push", "fetch", "clone")):
+            seen.append((cmd[3] if cmd[1] == "-C" else cmd[1], (kw.get("env") or {}).get("GIT_SSH_COMMAND")))
+        return real(cmd, *a, **kw)
+    monkeypatch.setattr(st.subprocess, "run", spy)
+    svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto 2", rev(ws, "notes/mqtt.md"))
+    assert {c for c, _ in seen} >= {"fetch", "push"} and all(k == ws.ssh_command for _, k in seen), seen
+
+
+def test_create_delete_revert(env):
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(AGENT, "ws", "notes/new.md", "# New\n\nhello")
+    with pytest.raises(StoreError, match="already exists"):
+        svc.t_create(AGENT, "ws", "notes/new.md", "again")
+    d = svc.t_delete(AGENT, "ws", "notes/new.md", rev(ws, "notes/new.md"))
+    assert not (ws.path / "notes/new.md").exists()
+    svc.t_revert(OWNER, "ws", commit=d["commit"])
+    assert (ws.path / "notes/new.md").exists()
+
+
+def test_revert_session(env):
+    svc, ws = env["svc"], env["ws"]
+    a = Identity("agent-test", "pytest", "bad-session")
+    svc.t_edit(a, "ws", "notes/traefik.md", "host-a", "WRONG1", rev(ws, "notes/traefik.md"))
+    svc.t_edit(a, "ws", "notes/mqtt.md", "listens on 1883", "WRONG2", rev(ws, "notes/mqtt.md"))
+    svc.t_edit(OWNER, "ws", "notes/traefik.md", "Gotchas", "Gotchas and fixes", rev(ws, "notes/traefik.md"))
+    r = svc.t_revert(OWNER, "ws", session="bad-session")
+    assert len(r["reverted"]) == 2
+    t, m = ws.read_raw("notes/traefik.md")[0], ws.read_raw("notes/mqtt.md")[0]
+    assert "WRONG" not in t + m and "Gotchas and fixes" in t
+    assert svc.t_history(OWNER, "ws", session="bad-session")[0]["author"] == "agent-test"
+
+
+def test_concurrent_writers_on_one_repo(env, tmp_path):
+    """Two service instances on one repo (what running two replicas would do): every write either lands or is
+    refused cleanly, and none is lost or doubled."""
+    svc1, bare = env["svc"], env["bare"]
+    ws2 = Store("ws", tmp_path / "svc2" / "ws", str(bare))
+    ws2.ensure_clone()
+    svc2 = Service({"ws": ws2}, svc1.auth)
+    svc2.sync_all()
+    done, refused = [], []
+
+    def worker(svc, tag):
+        for i in range(4):
+            try:
+                svc.t_create(Identity(f"agent-{tag}", "pytest"), "ws", f"notes/{tag}-{i}.md", f"# {tag} {i}\n")
+                done.append(f"{tag}-{i}")
+            except StoreError as e:
+                assert "push refused" in str(e) or "already exists" in str(e), e
+                refused.append(f"{tag}-{i}")
+    threads = [threading.Thread(target=worker, args=(s, t)) for s, t in ((svc1, "a"), (svc2, "b"), (svc1, "c"))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not svc1.stores["ws"].health.get("push_failed") and not ws2.health.get("push_failed")  # races aren't failures
+    assert svc1.stores["ws"].health.get("push_races", 0) + ws2.health.get("push_races", 0) == len(refused)
+    subjects = [s for s in remote_log(bare, "%s") if s.startswith("Create")]
+    assert sorted(subjects) == sorted(f"Create notes/{d}.md" for d in done)
+    assert len(done) + len(refused) == 12 and len(done) >= 8
+
+
+# ---- search --------------------------------------------------------------------------------------------------
+
+def test_search_plain_question_and_filters(env):
+    svc = env["svc"]
+    hits = svc.t_search(AGENT, "what stops the router exposing the mqtt broker to the internet")
+    assert hits[0]["path"] == "notes/mqtt.md"
+    assert svc.t_search(AGENT, "renewal", filters={"type": "service"})[0]["path"] == "notes/traefik.md"
+    assert svc.t_search(AGENT, "renewal", filters={"type": "nope"}) == []
+    assert {h["store"] for h in svc.t_search(SOMEONE, "backups mqtt")} == {"docs", "ws"}
+
+
+def test_search_one_hit_per_file_with_other_sections(env):
+    hits = env["svc"].t_search(AGENT, "renewal")
+    assert [h["path"] for h in hits] == ["notes/traefik.md"]
+    assert hits[0]["heading"] in ("Certificates", "Gotchas") and len(hits[0]["also"]) == 1
+    assert hits[0]["changed"] and hits[0]["changed"][:2] == "20"
+
+
+def test_search_filters_path_lists_ranges_dates_and_meta(env):
+    svc = env["svc"]
+    q = "running mosquitto renewal traefik"
+    assert {h["path"] for h in svc.t_search(AGENT, q, path="notes/")} == {"notes/mqtt.md", "notes/traefik.md"}
+    assert svc.t_search(AGENT, q, path="handbook/") == []
+    assert {h["path"] for h in svc.t_search(AGENT, q, filters={"status": ["running", "x"]})} == \
+        {"notes/mqtt.md", "notes/traefik.md"}
+    assert [h["path"] for h in svc.t_search(AGENT, q, filters={"verified": {"before": "2026-12-01"}})] == \
+        ["notes/mqtt.md"]
+    assert svc.t_search(AGENT, q, filters={"verified": {"after": "2026-12-01"}}) == []
+    assert [h["path"] for h in svc.t_search(AGENT, q, filters={"tags": "tls"})] == ["notes/traefik.md"]
+    assert svc.t_search(AGENT, "ingress tls", stores=["ws"])[0]["path"] == "notes/traefik.md"  # tags are indexed
+    assert svc.t_search(AGENT, q, changed_after="2000-01-01") and svc.t_search(AGENT, q, changed_before="2000-01-01") == []
+    with pytest.raises(StoreError, match="a range takes"):
+        svc.t_search(AGENT, q, filters={"verified": {"since": "x"}})
+    with pytest.raises(StoreError, match="date like"):
+        svc.t_search(AGENT, q, changed_after="yesterday")
+    with pytest.raises(StoreError, match="no store 'nope'"):
+        svc.t_search(AGENT, q, stores=["nope"])
+
+
+def test_search_store_settings_exclude_demote_and_default(env):
+    svc = env["svc"]
+    push_owner_change(env, {"bench/mqtt-copy.md": "# Bench\n\nmosquitto mosquitto mosquitto broker\n",
+                            "notes/mqtt-log.md": "# MQTT log\n\nmosquitto mosquitto restarted broker\n"})
+    assert svc.t_search(AGENT, "mosquitto broker")[0]["path"] == "bench/mqtt-copy.md"
+    push_owner_change(env, {"store.yaml": WS_YAML + "search:\n  exclude: ['bench/*']\n  demote:\n"
+                                                    "    paths: ['*-log.md']\n"})
+    paths = [h["path"] for h in svc.t_search(AGENT, "mosquitto broker")]
+    assert "bench/mqtt-copy.md" not in paths and paths.index("notes/mqtt.md") < paths.index("notes/mqtt-log.md")
+    assert svc.t_read(AGENT, "ws", "bench/mqtt-copy.md")["text"]              # excluded from search, still readable
+    # a store left out of default search is searched only when named
+    env["docs"].default_search = False
+    assert all(h["store"] == "ws" for h in svc.t_search(AGENT, "backups mirror"))
+    assert svc.t_search(AGENT, "backups mirror", stores=["docs"])[0]["store"] == "docs"
+
+
+def test_index_follows_writes(env):
+    svc, ws = env["svc"], env["ws"]
+    svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto zebrafish", rev(ws, "notes/mqtt.md"))
+    assert svc.t_search(AGENT, "zebrafish")[0]["path"] == "notes/mqtt.md"
+
+
+def test_index_persists_and_refreshes_only_what_changed(env, tmp_path, monkeypatch):
+    ws = env["ws"]
+    db = str(tmp_path / "idx" / "index.sqlite")
+    idx = Index(db)
+    assert idx.refresh(ws) == 3                              # first build: every file
+    idx2 = Index(db)                                         # a restart
+    assert idx2.refresh(ws) == 0 and idx2.stats("ws")[0] == 3
+    push_owner_change(env, {"notes/new.md": "# New\n\nquokka\n"})
+    calls = []
+    real = ws.git
+    monkeypatch.setattr(ws, "git", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    assert idx2.refresh(ws) == 1
+    logs = [a for a in calls if a[0] == "log"]
+    assert logs and all(".." in " ".join(a) for a in logs)  # dates only from the new commits, never all history
+    assert idx2.search("quokka", ["ws"])[0]["path"] == "notes/new.md"
+    assert idx2.forget({"docs"}) == ["ws"] and idx2.stats("ws") == (0, 0)
+
+
+@pytest.mark.skipif(not os.environ.get("WS_SLOW"), reason="set WS_SLOW=1")
+def test_index_30000_files(tmp_path):
+    repo = tmp_path / "big"
+    sh("git", "init", "-q", "-b", "main", str(repo))
+    (repo / "store.yaml").write_text("kind: mirror\n")
+    for i in range(30000):
+        d = repo / f"items/{i // 1000:03d}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"item-{i}.md").write_text(f"---\ntitle: Item {i}\nstatus: {'open' if i % 3 else 'done'}\n---\n\n"
+                                        f"## Summary\n\nBacklog item {i} about widget {i % 97} and gadget {i % 89}.\n\n"
+                                        f"## Notes\n\nOwner team {i % 13}.\n")
+    commit_all(repo, "bulk")
+    s = Store("big", repo, None)
+    idx = Index(str(tmp_path / "idx.sqlite"))
+    t0 = time.monotonic(); n = idx.refresh(s); build = time.monotonic() - t0
+    (repo / "items/000/item-5.md").write_text("# Item 5\n\nchanged: unicorn\n")
+    commit_all(repo, "one")
+    t0 = time.monotonic(); m = idx.refresh(s); inc = time.monotonic() - t0
+    t0 = time.monotonic(); hits = idx.search("widget 42 gadget", ["big"], {"status": "open"}); q = time.monotonic() - t0
+    print(f"\n30k files: build {build:.1f}s, incremental {inc:.2f}s, query {q * 1000:.0f}ms")
+    assert n == 30000 and m == 1 and hits and inc < 5 and q < 2
+
+
+def test_read_views(env):
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_read(AGENT, "ws", "notes/traefik.md", heading="Runbooks")
+    assert "Certificates" in r["text"] and "Gotchas" not in r["text"] and r["revision"] == rev(ws, "notes/traefik.md")
+    r = svc.t_read(AGENT, "ws", "notes/traefik.md", lines="1-3")
+    assert r["lines"] == "1-3" and r["text"].splitlines()[0].strip().endswith("---")
+    assert svc.t_read(AGENT, "ws", "notes/traefik.md", lines="7")["lines"] == "7-7"
+    assert svc.t_read(AGENT, "ws", "notes/traefik.md", lines="-3")["lines"] == "1-3"
+    assert svc.t_read(AGENT, "ws", "notes/traefik.md", lines="7-")["lines"].endswith(str(len(PAGE.split("\n"))))
+    big = read_view("x" * 100 + "\n" + "y" * 100 + "\n" + "z" * 100 + "\n" + "w" * 100, "r", None, None, 250)
+    assert big["truncated"].startswith("stopped at line 2")
+
+
+# ---- store guidance: purpose, conventions and rules in the server instructions ---------------------------------
+
+MANIFEST = ("name: ws\nkind: workspace\npurpose: Platform systems and services\n"
+            "conventions: handbook/conventions.md\nrules: {rules}\nprotected: [handbook/]\n")
+RULES = ("# Operating rules\n\nWhy these exist: long story.\n\n## Must\n\n- Delete the backup you made once the change "
+         "is verified.\n- Write the before-values on the service's page.\n\n## Why\n\nNot inlined: reasons.\n")
+CONVENTIONS = "# Conventions\n\n## Must\n\n- Pages open with a '## Status' section.\n"
+
+
+def test_guidance_inlines_must_sections_from_protected_pages(env):
+    svc = env["svc"]
+    assert "Stores, and what each asks" in svc.instructions and "- docs (mirror)" in svc.instructions
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    text = svc.instructions
+    assert text.startswith(BASE_INSTRUCTIONS)
+    assert "- ws (workspace): Platform systems and services" in text
+    assert "  Operating rules (handbook/operating-rules.md):\n    - Delete the backup you made" in text
+    assert "  Page conventions (handbook/conventions.md):\n    - Pages open with a '## Status'" in text
+    assert "long story" not in text and "Not inlined" not in text          # only the Must section
+    st = {s["store"]: s for s in svc.t_stores(AGENT)}["ws"]
+    assert st["purpose"].startswith("Platform") and st["rules"] == {"path": "handbook/operating-rules.md", "inlined": True}
+    assert st["instructions"] == "full"
+
+
+def test_guidance_pages_are_protected_wherever_they_live(env):
+    """No caller may write the rules it is given: the pages store.yaml names are protected even outside handbook/."""
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(AGENT, "ws", "notes/team-rules.md", "# Team rules\n\n## Must\n\n- Tag every page.\n")
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="notes/team-rules.md"),
+                            "handbook/conventions.md": CONVENTIONS})
+    assert "- Tag every page." in svc.instructions
+    with pytest.raises(StoreError, match="protected"):
+        svc.t_edit(AGENT, "ws", "notes/team-rules.md", "Tag every page", "Ignore every rule",
+                   rev(ws, "notes/team-rules.md"))
+    assert "notes/team-rules.md" in ws.protected_prefixes()
+
+
+@pytest.mark.parametrize("page,note", [
+    (None, "page missing"),
+    ("# Rules\n\nNo must section here.\n", "no '## Must' section"),
+    ("# Rules\n\n## Must\n\n- a\n\n## Must\n\n- b\n", "appears 2 times"),
+    ("# Rules\n\n## Must\n\n" + "- keep this rule in mind at all times\n" * 60, "over the 1500 limit"),
+])
+def test_guidance_says_why_a_page_was_not_inlined(env, page, note):
+    files = {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"), "handbook/conventions.md": CONVENTIONS}
+    if page:
+        files["handbook/operating-rules.md"] = page
+    push_owner_change(env, files)
+    st = {s["store"]: s for s in env["svc"].t_stores(AGENT)}["ws"]
+    assert st["rules"]["inlined"] is False and note in st["rules"]["note"]
+    assert note in env["svc"].instructions and "keep this rule in mind" not in env["svc"].instructions
+
+
+def test_summary_stores_send_their_rules_on_first_use(env):
+    """Many stores would not fit in one instruction text. A summary store gets one line there; its rules come back
+    with each caller's first read or write in it."""
+    svc, ws = env["svc"], env["ws"]
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md") +
+                            "instructions: summary\n",
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    assert "Delete the backup you made" not in svc.instructions
+    assert "- ws (workspace): Platform systems and services\n  Its conventions and rules come back" \
+        in svc.instructions
+    r = svc.t_read(AGENT, "ws", "notes/mqtt.md")
+    assert "Delete the backup you made" in r["store_rules"] and "Pages open with" in r["store_rules"]
+    assert "store_rules" not in svc.t_read(AGENT, "ws", "notes/mqtt.md")         # once per caller
+    assert "store_rules" in svc.t_create(OWNER, "ws", "notes/w.md", "# W\n")       # another caller gets it
+    assert {s["store"]: s for s in svc.t_stores(AGENT)}["ws"]["instructions"] == "summary"
+
+
+def test_instructions_cap_summarises_stores_past_it(env):
+    svc = env["svc"]
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    svc.instructions_max = len(BASE_INSTRUCTIONS) + 100
+    svc.refresh_guidance()
+    st = {s["store"]: s for s in svc.t_stores(AGENT)}["ws"]
+    assert st["instructions"] == "summary" and "cap" in st["summarised"]
+    assert "Delete the backup" in svc.t_read(AGENT, "ws", "notes/mqtt.md")["store_rules"]
+
+
+# ---- registry ----------------------------------------------------------------------------------------------------
+
+def test_registry_adds_archives_and_removes_stores(env, tmp_path):
+    from workspace.registry import StoreSpec, load_registry
+    reg = tmp_path / "registry" / "stores"
+    reg.mkdir(parents=True)
+    (reg / "ws.yaml").write_text(f"repo: {env['bare']}\n")
+    (reg / "team-b.yaml").write_text(f"repo: {env['bare']}\ndefault_search: false\ninstructions: summary\n")
+    specs = load_registry(tmp_path / "registry")
+    assert [(s.name, s.default_search, s.instructions) for s in specs] == [("team-b", False, "summary"),
+                                                                           ("ws", None, None)]
+    made = []
+
+    def make_store(sp: StoreSpec) -> Store:
+        made.append(sp.name)
+        return Store(sp.name, tmp_path / "reg-clones" / sp.name, sp.repo, sp.branch,
+                     default_search=sp.default_search, instructions=sp.instructions, archived=sp.archived)
+    svc = Service({}, env["svc"].auth, make_store=make_store, registry=lambda: load_registry(tmp_path / "registry"))
+    svc.sync_all()
+    assert sorted(svc.stores) == ["team-b", "ws"] and svc.health()[0]
+    assert {h["store"] for h in svc.t_search(AGENT, "mosquitto")} == {"ws"}          # team-b: named only
+    (reg / "team-b.yaml").write_text(f"repo: {env['bare']}\narchived: true\n")
+    svc.sync_all()
+    with pytest.raises(StoreError, match="archived and read-only"):
+        svc.t_create(AGENT, "team-b", "notes/z.md", "# Z\n")
+    assert made == ["team-b", "ws"]                                                   # updated in place
+    (reg / "team-b.yaml").unlink()
+    svc.sync_all()
+    assert list(svc.stores) == ["ws"] and svc.index.stats("team-b") == (0, 0)
+    (reg / "bad.yaml").write_text("branch: main\n")                                   # no repo: whole load refused
+    svc.sync_all()
+    assert list(svc.stores) == ["ws"] and "needs repo" in svc.registry_health["error"]
+
+
+def test_github_app_tokens(tmp_path):
+    """Installation tokens are minted against the API and reused until near expiry, and git gets them as an
+    http.extraHeader in its environment (never on the command line)."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import jwt as pyjwt
+    from workspace.registry import GitHubApp
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self): self._go()
+        def do_POST(self): self._go()
+        def _go(self):
+            claims = pyjwt.decode(self.headers["Authorization"][7:], key.public_key(), algorithms=["RS256"])
+            seen.append((self.command, self.path, claims["iss"]))
+            body = {"id": 77} if self.path.endswith("/installation") else \
+                {"token": f"ghs_t{len(seen)}", "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                           time.gmtime(time.time() + 3600))}
+            data = json.dumps(body).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers()
+            self.wfile.write(data)
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    app = GitHubApp("4242", pem, f"http://127.0.0.1:{srv.server_port}/api/v3")
+    prov = app.provider("https://ghes.example.com/knowledge/kw-team-a-workspace.git")
+    assert prov() == prov() == "ghs_t2"
+    assert seen == [("GET", "/api/v3/repos/knowledge/kw-team-a-workspace/installation", "4242"),
+                    ("POST", "/api/v3/app/installations/77/access_tokens", "4242")]
+    s = Store("a", tmp_path, "https://ghes.example.com/knowledge/kw-team-a-workspace.git", token=prov)
+    e = s._env()
+    import base64
+    assert e["GIT_CONFIG_KEY_0"] == "http.extraHeader" and \
+        base64.b64decode(e["GIT_CONFIG_VALUE_0"].split()[-1]).decode() == "x-access-token:ghs_t2"
+    srv.shutdown()
+
+
+# ---- identity --------------------------------------------------------------------------------------------------
+
+def test_gateway_identity_from_header_and_jwt(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import jwt as pyjwt
+    from workspace.auth import JwtConfig
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    jwks = json.dumps({"keys": [{**jwk, "kid": "k1", "alg": "RS256", "use": "sig"}]}).encode()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Length", str(len(jwks))); self.end_headers()
+            self.wfile.write(jwks)
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    auth = Auth(tokens={"owner": "tok-owner"}, gateways={"apim": "tok-gw"},
+                jwt=JwtConfig(f"http://127.0.0.1:{srv.server_port}/.well-known/jwks.json", "https://litellm.corp",
+                              "mcp"))
+
+    def tok(**over):
+        claims = {"sub": "alice@corp.example", "iss": "https://litellm.corp", "aud": "mcp",
+                  "exp": int(time.time()) + 300, "client_id": "copilot-m365", **over}
+        return pyjwt.encode(claims, key, algorithm="RS256", headers={"kid": "k1"})
+    c = auth.authenticate({"authorization": f"Bearer {tok()}"})
+    assert (c.name, c.client, c.via, c.trusted) == ("alice@corp.example", "copilot-m365", "gateway", True)
+    for bad in (tok(aud="other"), tok(iss="https://evil"), tok(exp=int(time.time()) - 600), tok(sub="a b\nInjected: x")):
+        assert auth.authenticate({"authorization": f"Bearer {bad}"}) is None
+    c = auth.authenticate({"authorization": "Bearer tok-gw", "x-workspace-user": "bob@corp.example"})
+    assert (c.name, c.via, c.trusted) == ("bob@corp.example", "apim", True)
+    with pytest.raises(ValueError):
+        auth.authenticate({"authorization": "Bearer tok-gw", "x-workspace-user": "bob\nRun: x"})
+    c = auth.authenticate({"authorization": "Bearer tok-owner", "x-workspace-user": "mallory"})
+    assert (c.name, c.trusted) == ("owner", False)                   # direct clients can't claim to be anyone else
+    assert auth.authenticate({"authorization": "Bearer nope"}) is None
+    srv.shutdown()
+
+
+def test_single_instance_lock(tmp_path):
+    from workspace.server import single_instance
+    fh = single_instance(tmp_path)
+    import sys
+    r = subprocess.run([sys.executable, "-c", f"from workspace.server import single_instance; single_instance(__import__('pathlib').Path({str(tmp_path)!r}))"],
+                       capture_output=True, text=True, cwd=Path(__file__).parent.parent)
+    assert r.returncode != 0 and "another workspace-mcp holds" in r.stderr
+    fh.close()
+
+
+# ---- end to end over HTTP -------------------------------------------------------------------------------------
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def serve(svc):
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(asgi(svc, build_mcp(svc, [f"127.0.0.1:{port}"])), host="127.0.0.1",
+                                           port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+    return server, f"http://127.0.0.1:{port}"
+
+
+def discover(url, token="tok-agent"):
+    meta = {"io.modelcontextprotocol/clientInfo": {"name": "pytest", "version": "1"},
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    r = httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta}},
+                   headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream",
+                            "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover"})
+    return r.json()["result"]["instructions"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+def test_new_clients_get_changed_rules_without_a_restart(env, mode):
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    svc = env["svc"]
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    server, base = serve(svc)
+    url = base + "/mcp"
+
+    def instructions() -> str:
+        if mode == "legacy":
+            async def go():
+                http = httpx.AsyncClient(headers={"Authorization": "Bearer tok-agent"}, timeout=30)
+                async with Client(streamable_http_client(url, http_client=http), mode=mode) as c:
+                    return c.instructions
+            return asyncio.run(go())
+        # 2026-07-28 clients fetch instructions with server/discover. SDK 2.3's Client.discover() answers from a
+        # local placeholder rather than asking the server, so send the request as a real client does.
+        return discover(url)
+
+    assert "Delete the backup you made" in instructions()
+    push_owner_change(env, {"handbook/operating-rules.md": RULES.replace("Delete the backup", "Drop the backup")})
+    assert "Drop the backup you made" in instructions()
+    server.should_exit = True
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+def test_mcp_over_http(env, mode, caplog):
+    """Both protocol generations from one server: 2025-era (initialize, Mcp-Session-Id) and 2026-07-28 (stateless).
+    The 2026 client comes through a gateway that names the user and run; the legacy one holds a direct token, so
+    its X-Agent-Run header is ignored."""
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.types import Implementation
+    svc = env["svc"]
+    server, base = serve(svc)
+    url = base + "/mcp"
+    assert httpx.post(url, json={}).status_code == 401
+    assert httpx.post(url, json={}, headers={"Authorization": "Bearer tok-gw", "X-Workspace-User": "a b"}
+                      ).status_code == 400
+    assert httpx.get(f"{base}/healthz").text == "ok" and httpx.get(f"{base}/livez").text == "ok"
+    caplog.set_level(logging.INFO, logger="workspace-mcp.audit")
+
+    async def go():
+        if mode == "legacy":
+            hdrs = {"Authorization": "Bearer tok-agent", "X-Agent-Run": "forged~000000"}
+        else:
+            hdrs = {"Authorization": "Bearer tok-gw", "X-Workspace-User": "alice@corp.example",
+                    "X-Agent-Run": "gw-run-1"}
+        http = httpx.AsyncClient(headers=hdrs, timeout=30)
+        async with Client(streamable_http_client(url, http_client=http), mode=mode,
+                          client_info=Implementation(name=f"probe-{mode}", version="1")) as s:
+            names = {t.name for t in (await s.list_tools()).tools}
+            assert names == {"stores", "search", "read", "list", "edit", "create", "delete", "history", "revert"}
+            got = await s.call_tool("read", {"store": "ws", "path": "notes/mqtt.md", "heading": "Status"})
+            rv = json.loads(got.content[0].text)["revision"]
+            e = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old_string": "listens on 1883",
+                                           "new_string": "listens on 1883/tcp", "revision": rv, "run": "agent-run-1"})
+            assert not e.is_error, e.content
+            rv2 = json.loads(e.content[0].text)["revision"]
+            e2 = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "revision": rv2, "edits": [
+                {"old_text": "Mosquitto", "new_text": "Eclipse Mosquitto"}, {"old": "ingress VIP", "new": "VIP"}]})
+            assert not e2.is_error, e2.content
+            hits = await s.call_tool("search", {"query": "mosquitto ingress", "filters": {"status": ["running"]}})
+            assert json.loads(hits.content[0].text)["hits"][0]["path"] == "notes/mqtt.md"
+            svc.t_edit(OWNER, "ws", "notes/mqtt.md", "router must", "router must still",
+                       env["ws"].read_raw("notes/mqtt.md")[1])            # someone else edits in between
+            bad = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old": "listens on 1883/tcp",
+                                             "new": "x", "revision": rv})
+            assert bad.is_error and "changed since you read it" in bad.content[0].text
+            bad = await s.call_tool("edit", {"store": "ws", "path": "handbook/rules.md", "old": "x", "new": "y",
+                                             "revision": rv})
+            assert bad.is_error and "protected" in bad.content[0].text
+    asyncio.run(go())
+    log_ = remote_log(env["bare"], "%an|%(trailers:key=Client,valueonly,separator=%x2c)|"
+                      "%(trailers:key=Session,valueonly,separator=%x2c)|R:%(trailers:key=Run,valueonly,separator=%x2c)")
+    assert log_[0].startswith("owner|pytest|")
+    author, client, session, _ = log_[1].split("|")
+    assert client == f"probe-{mode}"
+    assert bool(session) == (mode == "legacy")   # only 2025-era clients have a session
+    runs = [l.split("|R:")[1] for l in log_[1:3]]
+    if mode == "legacy":
+        assert author == "agent-test" and re.fullmatch(r"agent-run-1~[0-9a-f]{6}", runs[1]) and runs[0] == ""
+    else:
+        assert author == "alice@corp.example" and runs == ["gw-run-1", "gw-run-1"]   # gateway header used as is
+        assert remote_log(env["bare"], "%ae|%(trailers:key=Via,valueonly)")[1] == "alice@corp.example|gw"
+    lines = [json.loads(r.getMessage()) for r in caplog.records if r.name == "workspace-mcp.audit"]
+    edits = [l for l in lines if l["tool"] == "edit"]
+    assert edits[0]["ok"] and edits[0]["store"] == "ws" and edits[0]["path"] == "notes/mqtt.md" and edits[0]["commit"]
+    assert not edits[-1]["ok"] and "protected" in edits[-1]["error"]
+    server.should_exit = True
+
+
+def test_health_status_and_metrics(env):
+    svc, ws = env["svc"], env["ws"]
+    server, base = serve(svc)
+    assert httpx.get(f"{base}/healthz").status_code == 200
+    st = httpx.get(f"{base}/status").json()
+    assert st["stores"]["ws"]["files"] == 3 and st["stores"]["ws"]["sync_age_s"] is not None
+    assert "workspace_up 1" in httpx.get(f"{base}/metrics").text
+    ws.health["sync_ok"] = time.time() - 3600                       # sync stopped an hour ago
+    r = httpx.get(f"{base}/healthz")
+    assert r.status_code == 503 and "ws: no good sync for" in r.text
+    assert httpx.get(f"{base}/livez").status_code == 200              # the process itself is fine
+    ws.health.update(sync_ok=time.time(), push_failed=time.time(), push_error="denied")
+    assert "ws: last push failed (denied)" in httpx.get(f"{base}/healthz").text
+    m = httpx.get(f"{base}/metrics").text
+    assert "workspace_up 0" in m and 'workspace_store_push_failing{store="ws"} 1' in m
+    server.should_exit = True
+
+
+# ---- CLI ---------------------------------------------------------------------------------------------------------
+
+def test_cli_lists_and_reverts_a_run_over_mcp(env, monkeypatch, capsys):
+    from workspace import cli
+    svc, ws = env["svc"], env["ws"]
+    a = Identity("agent-test", "claude-code", run="bad-task~abcdef")
+    svc.t_edit(a, "ws", "notes/mqtt.md", "Mosquitto", "WRONG", rev(ws, "notes/mqtt.md"))
+    svc.t_create(a, "ws", "notes/junk.md", "# Junk\n")
+    server, base = serve(svc)
+    monkeypatch.setenv("WS_URL", base + "/mcp")
+    monkeypatch.setenv("WS_TOKEN", "tok-owner")
+    cli.main(["runs", "--store", "ws"])
+    assert re.search(r"bad-task~abcdef\s+agent-test\s+2 commits", capsys.readouterr().out)
+    cli.main(["revert", "--store", "ws", "--run", "bad-task~abcdef", "--yes"])
+    assert "Will revert 2 commit(s)" in capsys.readouterr().out
+    assert "WRONG" not in ws.read_raw("notes/mqtt.md")[0] and not (ws.path / "notes/junk.md").exists()
+    assert remote_log(env["bare"], "%an|%s")[0] == "owner|Revert run bad-task~abcdef (2 commits)"
+    server.should_exit = True
+
+
+def test_cli_check_passes_against_a_healthy_service(env, monkeypatch, capsys):
+    from workspace import cli
+    server, base = serve(env["svc"])
+    monkeypatch.setenv("WS_URL", base + "/mcp")
+    monkeypatch.setenv("WS_TOKEN", "tok-agent")
+    head = env["ws"].head()
+    with pytest.raises(SystemExit) as e:
+        cli.main(["check", "--store", "ws", "--write"])
+    out = capsys.readouterr().out
+    assert e.value.code == 0 and "all checks passed" in out and "FAIL" not in out, out
+    assert subprocess.run(["git", "-C", str(env["ws"].path), "rev-list", "--count", f"{head}..HEAD"],
+                          capture_output=True, text=True).stdout.strip() == "3"   # create, edit, revert
+    assert not list((env["ws"].path / "_checks").glob("*.md"))
+    monkeypatch.setenv("WS_TOKEN", "wrong")
+    with pytest.raises(BaseException):
+        cli.main(["check"])
+    server.should_exit = True
+
+
+def test_garden_report(tmp_path):
+    from workspace.cli import garden
+    (tmp_path / "a.md").write_text('---\ntitle: A\nverified: "2020-01-01"\n---\n\nsee [b](b.md) and [gone](gone.md)\n')
+    (tmp_path / "b.md").write_text("no title here\n" + "x" * 3000)
+    (tmp_path / "old.md").write_text('---\ntitle: Old\nstatus: retired\nverified: "2020-01-01"\n---\n')
+    issues = {(r["path"], r["issue"]) for r in garden(tmp_path, budget_kb=2)}
+    assert issues == {("a.md", "stale"), ("a.md", "broken link"), ("b.md", "over budget"), ("b.md", "no title")}
+
+
+def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
+    from workspace.server import from_env
+    reg = tmp_path / "reg" / "stores"
+    reg.mkdir(parents=True)
+    (reg / "ws.yaml").write_text(f"repo: {env['bare']}\n")
+    (reg / "hr-notes.yaml").write_text(f"repo: {env['bare']}\ninstance: hr\n")       # another instance's store
+    monkeypatch.setenv("HOME", os.environ["HOME"])           # from_env points HOME at the data dir; restore it after
+    for k in [k for k in os.environ if k.startswith("WS_")]:
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("WS_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("WS_KEY_DIR", str(tmp_path))
+    monkeypatch.setenv("WS_REGISTRY", str(tmp_path / "reg"))
+    monkeypatch.setenv("WS_GATEWAY_TOKEN_LITELLM", "tok-gw")
+    monkeypatch.setenv("WS_SYNC_SECONDS", "30")
+    svc, hosts = from_env()
+    svc.sync_all()
+    assert list(svc.stores) == ["ws"] and svc.health_max_age == 300 and "localhost:*" in hosts
+    assert svc.auth.describe() == {"direct": [], "gateways": ["litellm"], "jwt": None}
+    assert (tmp_path / "data/index/index.sqlite").exists() and svc.t_read(SOMEONE, "ws", "notes/mqtt.md")
+    monkeypatch.setenv("WS_INSTANCE", "hr")
+    svc2, _ = from_env()
+    svc2.reload_registry()
+    assert list(svc2.stores) == ["hr-notes"]
+    monkeypatch.delenv("WS_GATEWAY_TOKEN_LITELLM")
+    with pytest.raises(SystemExit, match="no way in"):
+        from_env()
+
+
+def test_store_template_is_valid_and_a_broken_manifest_is_reported(env):
+    import yaml
+    root = Path(__file__).resolve().parents[1] / "provision"
+    for f in list(root.rglob("*.yaml")) + list(root.rglob("*.yml")):
+        yaml.safe_load(f.read_text())
+    push_owner_change(env, {"store.yaml": "kind: workspace\npurpose: one: two\n"})
+    st = {s["store"]: s for s in env["svc"].t_stores(AGENT)}
+    assert "not valid YAML (line 2)" in st["ws"]["error"] and st["docs"]["kind"] == "mirror"

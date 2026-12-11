@@ -1,0 +1,39 @@
+# knowledge-registry: plan on every pull request, apply on merge. The service rereads the registry on its own
+# sync cycle, so a merged store is served within a minute of its repo existing.
+name: provision
+on:
+  pull_request:
+    paths: ["stores/**", "settings.yaml"]
+  push:
+    branches: [main]
+    paths: ["stores/**", "settings.yaml"]
+permissions:
+  contents: read
+concurrency:
+  group: provision
+  cancel-in-progress: false
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4          # pin by digest at work
+      - name: Mint a token for the provisioning App
+        id: app
+        uses: actions/create-github-app-token@v1   # pin by digest at work
+        with:
+          app-id: ${{ vars.PROVISION_APP_ID }}
+          private-key: ${{ secrets.PROVISION_APP_KEY }}
+          owner: knowledge
+      - name: Fetch provision.py from the workspace-mcp release
+        run: curl -fsSL "$PROVISION_URL" -o provision.py && pip install pyyaml==6.0.2
+        env:
+          PROVISION_URL: ${{ vars.PROVISION_SCRIPT_URL }}
+      - name: Plan
+        if: github.event_name == 'pull_request'
+        env: {GH_TOKEN: "${{ steps.app.outputs.token }}"}
+        run: python3 provision.py .
+      - name: Apply
+        if: github.event_name == 'push'
+        env: {GH_TOKEN: "${{ steps.app.outputs.token }}"}
+        run: python3 provision.py . --apply

@@ -1,0 +1,7 @@
+# A team's workspace: what the payments team's people and agents know and keep current.
+repo: https://ghes.example.com/knowledge/kw-payments-workspace.git
+kind: workspace
+owners: payments-kw-owners          # GHES team: reviews store.yaml and handbook/ changes
+readers: [payments]                 # GHES teams that may browse the repo (not used for service access)
+purpose: Payments services, their operations, incidents and decisions
+default_search: true

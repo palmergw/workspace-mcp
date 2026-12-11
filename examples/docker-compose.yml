@@ -1,0 +1,37 @@
+# workspace-mcp behind a reverse proxy and an MCP gateway. Copy, set the values marked <...>, and keep the
+# hardening as it is. The volume is a cache (clones + search index): git is the source of truth.
+services:
+  workspace-mcp:
+    image: ghcr.io/palmergw/workspace-mcp:2.0.0     # pin a digest in production: ...@sha256:<digest>
+    container_name: workspace-mcp
+    restart: unless-stopped
+    init: true               # reap git's helper processes; without it they pile up until nothing can fork
+    pids_limit: 512
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      WS_ALLOWED_HOSTS: <knowledge.internal.example>
+      # Stores: a registry repo (one stores/<name>.yaml per store, reread every minute) ...
+      WS_REGISTRY: https://<ghes.example>/<org>/knowledge-registry.git
+      # ... or a fixed list: WS_STORES: "team-a=https://<ghes>/<org>/kw-team-a-workspace.git;..."
+      # git access: one GitHub App installed on the org (Contents + Pull requests: read and write)
+      WS_GITHUB_APP_ID: <app id>
+      WS_GITHUB_APP_KEY_B64: ${WS_GITHUB_APP_KEY_B64:?base64 of the App private key}
+      WS_GITHUB_API_URL: https://<ghes.example>/api/v3        # omit for github.com
+      # Identity: the gateway signs each call (LiteLLM mcp_jwt_signer); see docs/operations.md
+      WS_JWT_JWKS_URL: https://<litellm.internal.example>/.well-known/jwks.json
+      WS_JWT_ISSUER: https://<litellm.internal.example>
+      WS_JWT_AUDIENCE: knowledge-mcp
+      # A service account that bypasses the gateway, e.g. a scheduled gardener (optional):
+      # WS_TOKEN_GARDENER: ${WS_TOKEN_GARDENER}
+    volumes:
+      - workspace-mcp-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"   # or join your proxy's network; only the gateway should reach it
+    logging:
+      options: {max-size: "20m", max-file: "5"}   # the audit log is one line per tool call: ship it somewhere
+
+volumes:
+  workspace-mcp-data: {}

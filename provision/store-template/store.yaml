@@ -1,0 +1,18 @@
+# A knowledge store: read and written through workspace-mcp. This file and handbook/ change only by pull request;
+# the service never writes them. Who can reach the service, and so this store, is decided by the MCP gateway.
+kind: workspace
+writer: workspace-mcp
+purpose: "TODO: one line on the systems or topics this store covers (it scopes the operating rules)"
+conventions: handbook/start-here.md    # its '## Must' section goes to every agent that uses this store
+rules: handbook/operating-rules.md     # same; applies whenever an agent acts on what this store covers
+protected: [handbook/]                 # folders (ending /) and pages that change only by pull request
+page_budget_kb: 20                     # writes over this get a warning to split the page or move logs out
+search:
+  default: true                        # searched when a caller names no stores
+  exclude: []                          # path globs never indexed, e.g. ['bench/*', 'archive/*']
+  demote:
+    paths: ['*-log.md']                # listed after every other hit
+    where: {status: [retired]}
+  meta_fields: [tags, aliases, owner, system]   # frontmatter fields matched by search
+# instructions: full                   # full (default for default-searched stores) or summary
+# secret_scan: true                    # refuse writes that look like they hold a secret (default on)

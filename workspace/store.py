@@ -1,0 +1,928 @@
+"""Stores: git repos of markdown that the MCP service reads, searches and (for workspaces) writes.
+
+The service is the only writer of a workspace store. Every write runs under the store's lock:
+pull, check the caller's revision, change the file, commit as the caller, push, reindex.
+A revision is the file's git blob hash, so one read from a local clone is valid too.
+
+Who may see or call what is decided upstream, by the MCP gateway (or, at home, by who holds a token). The service
+does not filter what a caller sees. It refuses writes only for reasons that hold whoever is calling: a mirror is
+written only by its sync job, an archived store is read-only, and protected pages (a store's guidance pages and the
+folders store.yaml lists) change only by a reviewed pull request to the repo.
+No MCP code here; server.py wraps this.
+"""
+from __future__ import annotations
+
+import base64, fnmatch, hashlib, logging, json, math, os, re, secrets, shutil, sqlite3, subprocess, tempfile, \
+    threading, time, urllib.parse
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+import yaml
+
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+FENCE = re.compile(r"^\s*(```|~~~)")
+FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+
+DEFAULT_PROTECTED = ("handbook/",)
+DEFAULT_META_FIELDS = ("tags", "aliases", "owner", "owners", "system", "epic")
+DEFAULT_BUDGET_KB = 20
+
+log = logging.getLogger("workspace")
+
+
+class StoreError(Exception):
+    """A refusal the caller can act on; the message says what to do."""
+
+
+@dataclass
+class Identity:
+    name: str                      # the person or client: a gateway-asserted user (UPN), else the token's name
+    client: str = "unknown"        # the client: gateway-asserted client ID, else MCP clientInfo.name
+    session: str = ""              # MCP session id (2025-era clients only)
+    run: str = ""                  # run ID: a gateway's X-Agent-Run header, else issued from the write's `run`
+    via: str = ""                  # the gateway that asserted name and client ('' for a direct token)
+
+    @property
+    def email(self) -> str:
+        return self.name if "@" in self.name else f"{self.name}@workspace.invalid"
+
+
+def blob_hash(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def parse_frontmatter(text: str) -> dict:
+    m = FRONTMATTER.match(text)
+    if not m:
+        return {}
+    try:
+        fm = yaml.safe_load(m.group(1))
+        return fm if isinstance(fm, dict) else {}
+    except yaml.YAMLError:
+        return {}
+
+
+def sections(text: str) -> list[dict]:
+    """Split a page into heading sections. Each: heading, level, start, end (1-based, inclusive lines), body.
+    The part before the first heading (after any frontmatter) is the lead, heading ''."""
+    lines = text.split("\n")
+    first = 0
+    m = FRONTMATTER.match(text)
+    if m:
+        first = m.group(0).count("\n")
+    out, fence = [], False
+    cur = {"heading": "", "level": 0, "start": first + 1}
+    for i in range(first, len(lines)):
+        line = lines[i]
+        if FENCE.match(line):
+            fence = not fence
+        h = None if fence else HEADING.match(line)
+        if h:
+            cur["end"] = i
+            out.append(cur)
+            cur = {"heading": h.group(2), "level": len(h.group(1)), "start": i + 1}
+    cur["end"] = len(lines)
+    out.append(cur)
+    for s in out:
+        s["body"] = "\n".join(lines[s["start"] - 1:s["end"]])
+    return [s for s in out if s["body"].strip() or s["heading"]]
+
+
+def section_span(text: str, heading: str) -> tuple[int, int]:
+    """Lines (1-based, inclusive) of the section under `heading`, including its sub-sections."""
+    secs = sections(text)
+    want = heading.strip().lstrip("#").strip().lower()
+    hits = [i for i, s in enumerate(secs) if s["heading"].lower() == want]
+    if not hits:
+        raise StoreError(f"no heading {heading!r}; headings: {[s['heading'] for s in secs if s['heading']][:40]}")
+    if len(hits) > 1:
+        raise StoreError(f"heading {heading!r} appears {len(hits)} times, at lines "
+                         f"{', '.join(str(secs[j]['start']) for j in hits)}; give lines='start-end' instead")
+    i = hits[0]
+    end = secs[i]["end"]
+    for s in secs[i + 1:]:
+        if s["level"] <= secs[i]["level"]:
+            break
+        end = s["end"]
+    return secs[i]["start"], end
+
+
+def fts_query(q: str) -> str:
+    """Words and "quoted phrases" OR-ed together, so a plain question still finds pages; bm25 ranks pages
+    that match more of them higher."""
+    phrases = re.findall(r'"([^"]+)"', q)
+    rest = re.sub(r'"[^"]*"', " ", q)
+    words = [w for w in re.findall(r"[\w][\w.\-]*", rest) if len(w) > 1 or w.isdigit()]
+    terms = ['"' + p.replace('"', "") + '"' for p in phrases] + ['"' + w + '"' for w in words]
+    if not terms:
+        raise StoreError("empty query")
+    return " OR ".join(dict.fromkeys(terms))
+
+
+# ---- secrets ----------------------------------------------------------------------------------------------------
+# Refused on write. Agents are told never to write secret values; this catches the common formats when one does.
+# A secret that reaches git needs a history rewrite (see the removal runbook), so refusing is far cheaper.
+
+SECRET_PATTERNS = [
+    ("private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b")),
+    ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("API secret key", re.compile(r"\bsk-(?:ant-|proj-|live-)?[A-Za-z0-9_\-]{32,}")),
+    ("Stripe key", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{20,}")),
+    ("JSON web token", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
+    ("Azure key", re.compile(r"(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/]{40,}={0,2}")),
+    ("URL with a password", re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s:/@<>{}]+:[^\s:/@<>{}$]{6,}@[\w.\-]+")),
+]
+ASSIGNED = re.compile(r"(?i)\b(?:password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|client[_\-]?secret)"
+                      r"\b\s*[:=]\s*[\"'`]?([^\s\"'`]{20,})")
+
+
+def _entropy(s: str) -> float:
+    n = len(s)
+    return -sum(c / n * math.log2(c / n) for c in Counter(s).values())
+
+
+def find_secrets(new: str, old: str = "") -> list[str]:
+    """Kinds of secret found in lines of `new` that are not in `old`, so a line already on the page never blocks
+    an unrelated edit. Placeholder values (<token>, xxxx, ${VAR}, paths) are not secrets."""
+    seen, kinds = set(old.split("\n")), []
+    for line in new.split("\n"):
+        if line in seen:
+            continue
+        for kind, rx in SECRET_PATTERNS:
+            if rx.search(line) and kind not in kinds:
+                kinds.append(kind)
+        for m in ASSIGNED.finditer(line):
+            v = m.group(1)
+            if (re.search(r"\d", v) and re.search(r"[A-Za-z]", v) and _entropy(v) >= 3.5
+                    and not re.search(r"[<>{}$/]|x{4,}|\.\.\.", v) and "assigned secret" not in kinds):
+                kinds.append("assigned secret")
+    return kinds
+
+
+# ---- stores -----------------------------------------------------------------------------------------------------
+
+def _manifest_defaults(m) -> dict:
+    m = m if isinstance(m, dict) else {}
+    m.setdefault("kind", "mirror")
+    if not isinstance(m.get("search"), dict):
+        m["search"] = {}
+    return m
+
+
+@dataclass
+class Store:
+    name: str
+    path: Path
+    remote: str | None = None          # None: local only (tests); otherwise pull/push to origin
+    branch: str = "main"
+    ssh_command: str | None = None     # GIT_SSH_COMMAND for this store's deploy key (one key per repo on GitHub)
+    token: Callable[[], str] | None = None   # HTTPS token provider (a GitHub App installation token)
+    default_search: bool | None = None # from the registry; None: store.yaml search.default, else True
+    instructions: str | None = None    # 'full' or 'summary'; None: store.yaml, else by default_search
+    archived: bool = False             # from the registry: served read-only
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    health: dict = field(default_factory=dict)   # last sync / push outcomes, for /healthz and /metrics
+    open_pr: Callable[[str, str, str, str], str] | None = None  # (head, base, title, body) -> PR URL (GitHub App)
+
+    def _env(self, extra: dict | None = None) -> dict:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        if self.ssh_command:
+            env["GIT_SSH_COMMAND"] = self.ssh_command
+        if self.token:
+            basic = base64.b64encode(f"x-access-token:{self.token()}".encode()).decode()
+            env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"})
+        return {**env, **(extra or {})}
+
+    # ---- git ---------------------------------------------------------------------------------
+    def git(self, *args: str, env: dict | None = None, check: bool = True, remote: bool = False,
+            input: str | None = None) -> str:
+        """remote=True adds the store's credentials (only fetch needs them here; push and clone build their own)."""
+        base = self._env() if remote else {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        r = subprocess.run(["git", "-C", str(self.path), *args], capture_output=True, text=True,
+                           env={**base, **(env or {})}, input=input)
+        if check and r.returncode:
+            raise StoreError(f"git {args[0]} failed: {r.stderr.strip()[-400:]}")
+        return r.stdout
+
+    def ensure_clone(self):
+        if not (self.path / ".git").exists():
+            if not self.remote:
+                raise StoreError(f"store {self.name}: no clone at {self.path} and no remote")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # core.symlinks=false: a symlink in the repo is checked out as a small text file, never followed.
+            r = subprocess.run(["git", "clone", "-q", "-c", "core.symlinks=false", "--branch", self.branch,
+                                self.remote, str(self.path)], capture_output=True, text=True, env=self._env())
+            if r.returncode:
+                raise StoreError(f"clone of {self.name} failed: {r.stderr.strip()[-400:]}")
+        self.configure()
+
+    def configure(self):
+        """Clone settings the service relies on, applied to old clones too: no symlinks, and no automatic
+        maintenance (its background processes outlive the git call; the service runs gc on a schedule)."""
+        want = {"core.symlinks": "false", "gc.auto": "0", "maintenance.auto": "false", "gc.autoDetach": "false"}
+        for k, v in want.items():
+            if self.git("config", "--get", k, check=False).strip() != v:
+                self.git("config", k, v)
+
+    def gc(self):
+        with self.lock:
+            self.git("gc", "--quiet")
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").strip()
+
+    def pull(self) -> bool:
+        """Fast-forward to the remote. Returns True if HEAD moved."""
+        if not self.remote:
+            return False
+        before = self.head()
+        self.git("fetch", "-q", "origin", self.branch, remote=True)
+        self.git("reset", "-q", "--hard", f"origin/{self.branch}")   # the service never keeps unpushed work
+        return self.head() != before
+
+    # ---- manifest & protection ---------------------------------------------------------------
+    def manifest(self) -> dict:
+        f = self.path / "store.yaml"
+        if f.is_symlink():
+            raise StoreError(f"store {self.name}: store.yaml is a symlink")
+        try:
+            return _manifest_defaults(yaml.safe_load(f.read_text()) if f.exists() else {})
+        except yaml.YAMLError as e:
+            where = getattr(e, "problem_mark", None)
+            raise StoreError(f"store {self.name}: store.yaml is not valid YAML"
+                             + (f" (line {where.line + 1})" if where else "") + f": {getattr(e, 'problem', e)}. "
+                             f"Its owners must fix it by pull request.") from None
+
+    def protected_prefixes(self, m: dict | None = None) -> list[str]:
+        """Folders (ending in /) and pages no one changes through the service: store.yaml `protected` (default
+        handbook/), the guidance pages it names, and, from the older format, every folder with an access.paths
+        rule."""
+        m = m or self.manifest()
+        out = list(m["protected"] if isinstance(m.get("protected"), list) else DEFAULT_PROTECTED)
+        out += [str(m[k]) for k in ("conventions", "rules") if m.get(k)]
+        legacy = (m.get("access") or {}).get("paths") if isinstance(m.get("access"), dict) else None
+        out += list(legacy or {})
+        return sorted({str(p).lstrip("/") for p in out if p})
+
+    def is_protected(self, rel: str, m: dict | None = None) -> bool:
+        return any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in self.protected_prefixes(m))
+
+    def writable(self) -> bool:
+        return self.manifest()["kind"] == "workspace" and not self.archived
+
+    def require_write(self, rel: str | None = None):
+        m = self.manifest()
+        if m["kind"] != "workspace":
+            raise StoreError(f"store {self.name} is a mirror; mirrors are written only by their sync job")
+        if self.archived:
+            raise StoreError(f"store {self.name} is archived and read-only")
+        if rel and self.is_protected(rel, m):
+            raise StoreError(f"{rel} is protected in store {self.name}: it changes only by a reviewed pull request. "
+                             f"To propose a change, send the same call with propose=true: it opens a pull request "
+                             f"for the store's owners instead of changing the page.")
+
+    def must_section(self, rel: str) -> str:
+        """The body of a page's '## Must' section (heading line dropped), or '' if it has none. Two such sections
+        raise StoreError: the owner must make it unambiguous."""
+        text, _ = self.read_raw(rel)
+        try:
+            lo, hi = section_span(text, "Must")
+        except StoreError as e:
+            if str(e).startswith("no heading"):
+                return ""
+            raise
+        return "\n".join(text.split("\n")[lo:hi]).strip()
+
+    def budget_bytes(self) -> int:
+        return int(float(self.manifest().get("page_budget_kb") or DEFAULT_BUDGET_KB) * 1024)
+
+    # ---- files -------------------------------------------------------------------------------
+    def safe(self, path: str) -> Path:
+        """A path inside the store that is a regular .md file or doesn't exist yet. Nothing along it may be a
+        symlink: a store repo is written by people the service doesn't vouch for, and a link could point at the
+        service's own environment or keys."""
+        p = PurePosixPath(path.strip().lstrip("/"))
+        if not str(p) or str(p) == "." or p.is_absolute() or ".." in p.parts or p.parts[0] == ".git" \
+                or p.suffix != ".md":
+            raise StoreError(f"bad path {path!r}: use a relative .md path inside the store")
+        cur = self.path
+        for part in p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise StoreError(f"bad path {path!r}: it is or passes through a symlink, which the service never "
+                                 f"follows")
+        return self.path / p
+
+    def files(self) -> list[str]:
+        """Tracked regular .md files: no symlinks (git mode 120000) and no submodules."""
+        out = []
+        for rec in self.git("ls-files", "-s", "-z", "--", "*.md").split("\0"):
+            meta, _, rel = rec.partition("\t")
+            if rel and meta.split(" ")[0] in ("100644", "100755"):
+                out.append(rel)
+        return sorted(out)
+
+    def read_raw(self, path: str) -> tuple[str, str]:
+        f = self.safe(path)
+        if not f.is_file():
+            raise StoreError(f"no file {path!r} in store {self.name}")
+        data = f.read_bytes()
+        return data.decode("utf-8"), blob_hash(data)
+
+    # ---- writes ------------------------------------------------------------------------------
+    @staticmethod
+    def _trailers(who: Identity) -> str:
+        return (f"\n\nClient: {who.client}" + (f"\nVia: {who.via}" if who.via else "")
+                + (f"\nSession: {who.session}" if who.session else "") + (f"\nRun: {who.run}" if who.run else ""))
+
+    @staticmethod
+    def _author_env(who: Identity) -> dict:
+        return {"GIT_AUTHOR_NAME": who.name, "GIT_AUTHOR_EMAIL": who.email,
+                "GIT_COMMITTER_NAME": "workspace-mcp", "GIT_COMMITTER_EMAIL": "workspace-mcp@workspace.invalid"}
+
+    def _commit(self, who: Identity, message: str) -> str:
+        self.git("commit", "-q", "--no-verify", "-m", message + self._trailers(who), env=self._author_env(who))
+        commit = self.head()
+        if self.remote:
+            r = subprocess.run(["git", "-C", str(self.path), "push", "-q", "origin", f"HEAD:{self.branch}"],
+                               capture_output=True, text=True, env=self._env())
+            if r.returncode:
+                log.warning("push %s failed: %s", self.name, r.stderr.strip()[-400:])
+                if re.search(r"fetch first|non-fast-forward|stale info|cannot lock ref", r.stderr):
+                    self.health["push_races"] = self.health.get("push_races", 0) + 1   # another writer won: benign
+                else:                                                                # denied, ruleset, outage
+                    self.health.update(push_failed=time.time(), push_error=r.stderr.strip()[-200:])
+                self.git("reset", "-q", "--hard", f"origin/{self.branch}")
+                raise StoreError("push refused (the remote moved, or no write access); nothing was saved. "
+                                 "Re-read the file and try again.")
+            self.health["push_ok"] = time.time()
+        return commit
+
+    def _blob_at(self, commit: str, rel: str) -> str:
+        return self.git("rev-parse", "-q", "--verify", f"{commit}:{rel}", check=False).strip()
+
+    def stale_error(self, rel: str, expected: str) -> StoreError:
+        """The current revision is not echoed: the agent must read the file again, so a passing check means it
+        saw the current text."""
+        who = []
+        try:
+            for c in self.history(rel, limit=10):
+                if self._blob_at(c["commit"], rel) == expected:
+                    break
+                if c["author"] not in who:
+                    who.append(c["author"])
+        except StoreError:
+            pass
+        by = f" (changed by {', '.join(who[:3])})" if who else ""
+        return StoreError(f"{rel} changed since you read it{by}. Read it again (the section you are changing is "
+                          f"enough) and redo the edit with the revision that read returns.")
+
+    def own_run_since(self, rel: str, revision: str, who: Identity, depth: int = 50) -> bool:
+        """True if `revision` was this file's content at some commit and every later commit to the file belongs
+        to the caller's run. Agents send several edits to one page at once; each one after the first carries a
+        revision the agent itself made stale."""
+        if not who.run or not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
+            return False
+        for c in self.history(rel, limit=depth):
+            if self._blob_at(c["commit"], rel) == revision:
+                return True
+            if c["run"] != who.run:
+                return False
+        return False
+
+    def _write_locked(self, who: Identity, rel: str, text: str | None, expected: str | None, message: str,
+                      must_not_exist: bool = False) -> dict:
+        """Under the lock, after a pull. text=None deletes."""
+        f = self.safe(rel)
+        exists, old = f.is_file(), ""
+        if must_not_exist and exists:
+            raise StoreError(f"{rel} already exists; read it and use edit")
+        if not must_not_exist:
+            if not exists:
+                raise StoreError(f"no file {rel!r} in store {self.name}")
+            old_bytes = f.read_bytes()
+            old = old_bytes.decode("utf-8", "replace")
+            if blob_hash(old_bytes) != expected:
+                raise self.stale_error(rel, expected or "")
+        self._scan(text, old)
+        if text is None:
+            self.git("rm", "-q", "--", rel)
+        else:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            self.git("add", "--", rel)
+        if not self.git("status", "--porcelain", "--", rel).strip():
+            raise StoreError("no change: the new content equals the current content")
+        commit = self._commit(who, message)
+        out = {"path": rel, "revision": None if text is None else blob_hash(text.encode()), "commit": commit[:12]}
+        if text is not None:
+            size, budget = len(text.encode()), self.budget_bytes()
+            if size > budget:
+                out["warning"] = (f"page is {size // 1024} KB, over the store's {budget // 1024} KB budget: move "
+                                  f"history or logs to {rel[:-3]}-log.md, or split the page")
+        return out
+
+    def _scan(self, text: str | None, old: str):
+        if text is not None and self.manifest().get("secret_scan", True) is not False:
+            kinds = find_secrets(text, old)
+            if kinds:
+                raise StoreError(f"refused: the new text looks like it holds a secret ({', '.join(kinds)}). Never "
+                                 f"write secret values; name where the secret lives instead (e.g. its vault path).")
+
+    def web_url(self) -> str | None:
+        """The repo's web page, from its remote (https, ssh:// or scp-style); None for a local remote."""
+        r = self.remote or ""
+        if r.startswith("git@"):
+            host, _, path = r[4:].partition(":")
+        elif r.startswith(("https://", "ssh://")):
+            u = urllib.parse.urlparse(r)
+            host, path = u.hostname or "", u.path
+        else:
+            return None
+        host = "github.com" if host == "ssh.github.com" else host
+        return f"https://{host}/{path.strip('/').removesuffix('.git')}"
+
+    def propose(self, who: Identity, path: str, change: Callable[[str | None], str | None], revision: str | None,
+                message: str, create: bool = False) -> dict:
+        """Commit a change to a proposal branch instead of the store's branch, and open a pull request for the
+        store's owners (with a GitHub App) or return the link that opens one. This is how anyone changes a
+        protected page through the service; it works for any page. One branch per run, so every proposal in a
+        task lands in one pull request. change(old text, or None if the file is absent) -> new text (None
+        deletes). revision: what the caller read, on the store's branch or on the proposal branch."""
+        rel = str(self.safe(path).relative_to(self.path))
+        if self.manifest()["kind"] != "workspace":
+            raise StoreError(f"store {self.name} is a mirror; change its source instead")
+        if self.archived:
+            raise StoreError(f"store {self.name} is archived and read-only")
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "-", who.run or f"{who.name}-{secrets.token_hex(3)}").strip("-.")
+        branch = f"propose/{tag}"
+        with self.lock:
+            self.pull()
+            ref = f"refs/remotes/origin/{branch}" if self.remote else f"refs/heads/{branch}"
+            if self.remote:
+                self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:{ref}", remote=True, check=False)
+            tip = self.git("rev-parse", "-q", "--verify", ref, check=False).strip()
+            start = tip or self.head()
+            blob = self._blob_at(start, rel)
+            if create and blob:
+                raise StoreError(f"{rel} already exists" + (" on the proposal branch" if tip else "")
+                                 + "; read it and use edit")
+            if not create:
+                if not blob:
+                    raise StoreError(f"no file {rel!r} in store {self.name}")
+                if revision not in {blob, self._blob_at("HEAD", rel)}:
+                    raise self.stale_error(rel, revision or "")
+            old = self.git("cat-file", "blob", blob) if blob else None
+            text = change(old)
+            self._scan(text, old or "")
+            idx = Path(tempfile.mkdtemp(prefix="ws-idx-")) / "index"
+            try:
+                env = {"GIT_INDEX_FILE": str(idx)}
+                self.git("read-tree", start, env=env)
+                if text is None:
+                    self.git("update-index", "--force-remove", "--", rel, env=env)
+                else:
+                    new_blob = self.git("hash-object", "-w", "--stdin", input=text).strip()
+                    self.git("update-index", "--add", "--cacheinfo", f"100644,{new_blob},{rel}", env=env)
+                tree = self.git("write-tree", env=env).strip()
+            finally:
+                shutil.rmtree(idx.parent, ignore_errors=True)
+            if tree == self.git("rev-parse", f"{start}^{{tree}}").strip():
+                raise StoreError("no change: the new content equals the current content")
+            commit = self.git("commit-tree", tree, "-p", start, "-m",
+                              f"Propose: {message}" + self._trailers(who), env=self._author_env(who)).strip()
+            if self.remote:
+                r = subprocess.run(["git", "-C", str(self.path), "push", "-q", "origin",
+                                    f"{commit}:refs/heads/{branch}"], capture_output=True, text=True, env=self._env())
+                if r.returncode:
+                    log.warning("proposal push %s failed: %s", self.name, r.stderr.strip()[-400:])
+                    raise StoreError(f"could not push the proposal branch {branch}; nothing was saved. Read the "
+                                     f"file again and retry. ({r.stderr.strip()[-160:]})")
+            else:
+                self.git("update-ref", f"refs/heads/{branch}", commit)
+        out = {"proposed": True, "applied": False, "path": rel, "branch": branch, "commit": commit[:12],
+               "revision": None if text is None else blob_hash(text.encode())}
+        web = self.web_url()
+        if self.open_pr:
+            try:
+                out["pull_request"] = self.open_pr(branch, self.branch, f"Proposal: {message}",
+                                                   f"Proposed through workspace-mcp by {who.name} "
+                                                   f"(client {who.client}{', run ' + who.run if who.run else ''}).")
+            except Exception as e:                       # the branch is pushed; a person can still open the PR
+                log.warning("opening a pull request for %s/%s failed: %s", self.name, branch, e)
+        if web and not out.get("pull_request"):
+            out["open_pull_request"] = f"{web}/compare/{self.branch}...{branch}?expand=1"
+        out["note"] = ("Not applied. The change is on branch " + branch + " and takes effect only when a store owner "
+                       "merges the pull request. Tell the user, with the link. Later proposals in this run add to "
+                       "the same branch; read from the store shows the current page, not the proposal.")
+        return out
+
+    def write(self, who: Identity, path: str, text: str | None, expected: str | None, message: str,
+              must_not_exist: bool = False) -> dict:
+        """text=None deletes. expected: the revision the caller read (None only with must_not_exist)."""
+        rel = str(self.safe(path).relative_to(self.path))
+        self.require_write(rel)
+        with self.lock:
+            self.pull()
+            return self._write_locked(who, rel, text, expected, message, must_not_exist)
+
+    def edit(self, who: Identity, path: str, edits: list[dict], revision: str) -> dict:
+        """Apply every replacement in order, each to the text as the previous one left it, as one commit. Each
+        is {old, new, heading?, lines?}. If any fails, nothing is saved."""
+        rel = str(self.safe(path).relative_to(self.path))
+        self.require_write(rel)
+        if not edits:
+            raise StoreError("no edits: give old and new, or edits=[{old, new}, ...]")
+        with self.lock:
+            self.pull()
+            text, current = self.read_raw(rel)
+            if current != revision and not self.own_run_since(rel, revision, who):
+                raise self.stale_error(rel, revision)
+            for i, e in enumerate(edits):
+                try:
+                    text = apply_edit(text, e.get("old"), e.get("new"), e.get("heading"), e.get("lines"))
+                except StoreError as err:
+                    raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
+                                     + (" Nothing was saved." if len(edits) > 1 else "")) from None
+            return self._write_locked(who, rel, text, current, f"Edit {rel}")
+
+    def history(self, path: str | None = None, author: str | None = None, session: str | None = None,
+                limit: int = 20, run: str | None = None, exact_run: bool = False) -> list[dict]:
+        """run: a run ID matches exactly; a bare label also matches every run ID issued from it (label~...)."""
+        fmt = "%H%x1f%an%x1f%aI%x1f%s%x1f%(trailers:key=Client,valueonly,separator=%x2c)%x1f" \
+              "%(trailers:key=Session,valueonly,separator=%x2c)%x1f%(trailers:key=Run,valueonly,separator=%x2c)%x1e"
+        args = ["log", f"--format={fmt}", "-n", "2000"] + (["--", str(self.safe(path).relative_to(self.path))]
+                                                          if path else [])
+        out = []
+        for rec in self.git(*args).split("\x1e"):
+            parts = rec.strip("\n").split("\x1f")
+            if len(parts) < 7:
+                continue
+            c, an, at, subj, client, sess, rn = (p.strip() for p in parts[:7])
+            run_hit = not run or rn == run or (not exact_run and "~" not in run and rn.startswith(run + "~"))
+            if (author and an != author) or (session and sess != session) or not run_hit:
+                continue
+            out.append({"commit": c[:12], "author": an, "time": at, "summary": subj, "client": client,
+                        "session": sess, "run": rn})
+            if len(out) >= limit:
+                break
+        return out
+
+    def _full(self, ref: str) -> str:
+        full = self.git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False).strip()
+        if not full:
+            raise StoreError(f"no commit {ref!r}")
+        return full
+
+    def revert(self, who: Identity, commit: str | None = None, session: str | None = None,
+               since: str | None = None, commits: list[str] | None = None, run: str | None = None) -> dict:
+        """Undo, as one new commit, exactly one of: a commit; a list of commits (e.g. the ones your writes returned);
+        every commit labelled with a run; every commit of an MCP session (2025-era clients); or a commit and every
+        later one by the same author and client (since). All or nothing: a conflict changes nothing."""
+        self.require_write()
+        if sum(map(bool, (commit, session, since, commits, run))) != 1:
+            raise StoreError("give exactly one of commit, commits, run, since or session")
+        with self.lock:
+            self.pull()
+            if commit:
+                targets, what = [self._full(commit)], f"commit {commit}"
+            elif commits:
+                wanted = {self._full(c) for c in commits}
+                # Newest first, so each revert applies on top of the next-older one.
+                order = self.git("rev-list", "HEAD").split()
+                missing = wanted - set(order)
+                if missing:
+                    raise StoreError(f"not on main: {', '.join(m[:12] for m in missing)}")
+                targets = [h for h in order if h in wanted]
+                what = f"{len(targets)} commits"
+            elif since:
+                full = self._full(since)
+                if subprocess.run(["git", "-C", str(self.path), "merge-base", "--is-ancestor", full, "HEAD"],
+                                  capture_output=True).returncode:
+                    raise StoreError(f"commit {since!r} is not on main")
+                key = self.git("log", "-1", "--format=%an%x1f%(trailers:key=Client,valueonly)", full).strip()
+                later = self.git("log", "--format=%H%x1f%an%x1f%(trailers:key=Client,valueonly)%x1e",
+                                 f"{full}..HEAD").split("\x1e")
+                targets = [h for h, an, cl in (r.strip("\n").split("\x1f")[:3] for r in later if r.strip())
+                           if f"{an}\x1f{cl.strip()}" == key] + [full]
+                what = f"since {since} ({len(targets)} commits)"
+            else:
+                if run and "~" not in run:
+                    ids = sorted({h["run"] for h in self.history(run=run, limit=500)})
+                    raise StoreError(f"give the run ID, not the label: {', '.join(ids) or 'none found'}")
+                hist = self.history(session=session, run=run, limit=500, exact_run=True)
+                targets = [self.git("rev-parse", h["commit"]).strip() for h in hist]
+                label = f"run {run}" if run else f"session {session}"
+                if not targets:
+                    raise StoreError(f"no commits from {label}")
+                what = f"{label} ({len(targets)} commits)"
+            r = subprocess.run(["git", "-C", str(self.path), "revert", "--no-commit", *targets],
+                               capture_output=True, text=True)
+            if r.returncode:
+                self.git("revert", "--abort", check=False)
+                self.git("reset", "-q", "--hard", "HEAD")
+                raise StoreError("revert conflicts with later edits; nothing was changed. Revert the later commits "
+                                 "first, or edit by hand")
+            touched = [x for x in self.git("diff", "--cached", "--name-only").split("\n") if x]
+            m = self.manifest()
+            blocked = [x for x in touched if self.is_protected(x, m) or not x.endswith(".md")]
+            if blocked:
+                self.git("reset", "-q", "--hard", "HEAD")
+                raise StoreError(f"store {self.name}: the revert would change protected files "
+                                 f"({', '.join(blocked)}); those change only by a reviewed pull request")
+            new = self._commit(replace(who, run=""), f"Revert {what}")  # unlabelled: a revert is not part of the run
+        return {"commit": new[:12], "reverted": [t[:12] for t in targets]}
+
+
+def apply_edit(text: str, old: str | None, new: str | None, heading: str | None = None,
+               lines: str | None = None) -> str:
+    if not old:
+        raise StoreError("old text is empty; quote the exact text to replace")
+    if new is None:
+        raise StoreError("new text is missing; give new='' to delete the old text")
+    rows = text.split("\n")
+    lo, hi = scope_span(text, heading, lines)
+    before, scope, after = "\n".join(rows[:lo - 1]), "\n".join(rows[lo - 1:hi]), "\n".join(rows[hi:])
+    n = scope.count(old)
+    where = (f"section {heading!r}" + (f", lines {lo}-{hi}" if lines else "")) if heading else \
+        f"lines {lo}-{hi}" if lines else "the file"
+    if n != 1:
+        raise StoreError(f"old text found {n} times in {where}; it must match exactly once. "
+                         + ("Quote more surrounding text, or narrow with heading= or lines=." if n else
+                            "Re-read the file and quote it exactly (whitespace included)."))
+    scope = scope.replace(old, new, 1)
+    parts = ([before] if lo > 1 else []) + [scope] + ([after] if hi < len(rows) else [])
+    return "\n".join(parts)
+
+
+# ---- search index -----------------------------------------------------------------------------------------------
+
+SCHEMA_VERSION = "4"
+
+
+def _date_epoch(value: str, field_name: str) -> int:
+    try:
+        return int(time.mktime(time.strptime(str(value)[:10], "%Y-%m-%d")))
+    except (ValueError, TypeError):
+        raise StoreError(f"{field_name} must be a date like 2026-11-30") from None
+
+
+class Index:
+    """SQLite FTS5 over heading sections of every store, plus per-file metadata. Kept on the volume and keyed by
+    each store's indexed HEAD, so a restart reindexes only what changed; delete the file to rebuild from git."""
+
+    def __init__(self, path: str = ":memory:"):
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.mu = threading.RLock()
+        with self.mu:
+            if path != ":memory:":
+                self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            row = self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if not row or row[0] != SCHEMA_VERSION:
+                self.db.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sec; "
+                                      "DROP TABLE IF EXISTS heads;")
+            self.db.executescript("""
+              CREATE TABLE IF NOT EXISTS files(store TEXT, path TEXT, title TEXT, size INT, changed INT,
+                                               revision TEXT, fm TEXT, r0 INT, r1 INT, PRIMARY KEY(store, path));
+              CREATE VIRTUAL TABLE IF NOT EXISTS sec USING fts5(store UNINDEXED, path, heading, body, meta,
+                                               start UNINDEXED, end UNINDEXED, tokenize='porter unicode61');
+              CREATE TABLE IF NOT EXISTS heads(store TEXT PRIMARY KEY, head TEXT);""")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
+            self.db.commit()
+
+    def index_file(self, store: Store, rel: str, changed: int | None = None, manifest: dict | None = None,
+                   fresh: bool = False):
+        """fresh: the store's rows were just cleared, so there is nothing to delete first."""
+        m = manifest or store.manifest()
+        f = store.path / rel
+        with self.mu:
+            if not fresh:
+                old = self.db.execute("SELECT r0, r1 FROM files WHERE store=? AND path=?", (store.name, rel)).fetchone()
+                if old and old[0] is not None:    # a file's sections have consecutive rowids: delete by range
+                    self.db.execute("DELETE FROM sec WHERE rowid BETWEEN ? AND ?", old)
+                self.db.execute("DELETE FROM files WHERE store=? AND path=?", (store.name, rel))
+            try:
+                store.safe(rel)
+            except StoreError:
+                return                                   # a symlink, or not a .md path: never indexed
+            if not f.is_file() or any(fnmatch.fnmatch(rel, g) for g in m["search"].get("exclude") or []):
+                return
+            data = f.read_bytes()
+            text = data.decode("utf-8", "replace")
+            fm = parse_frontmatter(text)
+            title = str(fm.get("title") or next((s["heading"] for s in sections(text) if s["level"] == 1), rel))
+            fields = m["search"].get("meta_fields") or DEFAULT_META_FIELDS
+            meta = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v)
+                            for k, v in fm.items() if k in fields and v is not None)
+            ids = [self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?)",
+                                   (store.name, rel, s["heading"] or title, s["body"], meta, s["start"], s["end"])
+                                   ).lastrowid for s in sections(text)]
+            self.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)",
+                            (store.name, rel, title, len(data), changed or 0, blob_hash(data),
+                             json.dumps(fm, default=str), min(ids) if ids else None, max(ids) if ids else None))
+
+    @staticmethod
+    def _times(store: Store, rev_range: str | None) -> dict[str, int]:
+        """Last-change time per .md path over rev_range (the whole history only on a full rebuild)."""
+        times = {}
+        args = ["log", "--format=%x1e%ct", "--name-only", "--no-renames"] + ([rev_range] if rev_range else []) + \
+            ["--", "*.md"]
+        for block in store.git(*args).split("\x1e"):
+            lines = [l for l in block.strip().split("\n") if l]
+            if lines:
+                for p in lines[1:]:
+                    times.setdefault(p, int(lines[0]))
+        return times
+
+    @staticmethod
+    def _manifest_at(store: Store, commit: str) -> dict:
+        raw = store.git("show", f"{commit}:store.yaml", check=False)
+        try:
+            return _manifest_defaults(yaml.safe_load(raw) if raw else {})
+        except yaml.YAMLError:
+            return _manifest_defaults({})
+
+    def refresh(self, store: Store, full: bool = False) -> int:
+        """Reindex what changed since the indexed HEAD (or everything). Returns the number of files reindexed."""
+        head = store.head()
+        with self.mu:
+            row = self.db.execute("SELECT head FROM heads WHERE store=?", (store.name,)).fetchone()
+        if row and row[0] == head and not full:
+            return 0
+        if row and not full and store.git("cat-file", "-t", row[0], check=False).strip() != "commit":
+            full = True                       # the indexed HEAD is gone (force-push, fresh clone): rebuild
+        m = store.manifest()
+        with self.mu:
+            known = {}
+            if full or not row:
+                times = self._times(store, None)
+                self.db.execute("DELETE FROM sec WHERE store=?", (store.name,))
+                self.db.execute("DELETE FROM files WHERE store=?", (store.name,))
+                changed = store.files()
+            else:
+                times = self._times(store, f"{row[0]}..{head}")
+                changed = [p for p in store.git("diff", "--name-only", "--no-renames", row[0], head, "--",
+                                                "*.md").split("\n") if p]
+                if m["search"] != self._manifest_at(store, row[0])["search"]:
+                    changed = sorted(set(changed) | set(store.files()))   # search settings changed: redo all
+                    known = dict(self.db.execute("SELECT path, changed FROM files WHERE store=?",
+                                                 (store.name,)).fetchall())
+            fresh = bool(full or not row)
+            for rel in changed:
+                self.index_file(store, rel, times.get(rel) or known.get(rel), m, fresh=fresh)
+            self.db.execute("INSERT OR REPLACE INTO heads VALUES(?,?)", (store.name, head))
+            self.db.commit()
+        return len(changed)
+
+    def forget(self, keep: set[str]) -> list[str]:
+        """Drop every store not in keep (removed from the registry)."""
+        with self.mu:
+            gone = [r[0] for r in self.db.execute("SELECT store FROM heads").fetchall() if r[0] not in keep]
+            for s in gone:
+                for t in ("sec", "files", "heads"):
+                    self.db.execute(f"DELETE FROM {t} WHERE store=?", (s,))
+            self.db.commit()
+        return gone
+
+    def search(self, query: str, stores: list[str], filters: dict | None = None, limit: int = 10,
+               path: str | None = None, changed_after: str | None = None, changed_before: str | None = None,
+               demote: dict[str, dict] | None = None, per_file: bool = True) -> list[dict]:
+        """filters: frontmatter field -> exact value, a list (any of), or {"after": x, "before": y} (string
+        order, so ISO dates work). A list-valued field matches if any element does. demote: store -> {paths:
+        [globs], where: {field: [values]}}; demoted pages come after every page that isn't. per_file: one
+        hit per file (its best section), with up to five other matching sections in `also`."""
+        if not stores:
+            return []
+        q = fts_query(query)
+        where, args = [f"sec.store IN ({','.join('?' * len(stores))})"], list(stores)
+        for k, v in (filters or {}).items():
+            if not re.fullmatch(r"[A-Za-z0-9_\-]+", k):
+                raise StoreError(f"bad filter field {k!r}")
+            jp = f"'$.\"{k}\"'"
+            if isinstance(v, dict):
+                if not v or set(v) - {"after", "before"}:
+                    raise StoreError(f"filter {k}: a range takes 'after' and/or 'before', e.g. "
+                                     f'{{"after": "2026-11-01"}}')
+                for op, sym in (("after", ">"), ("before", "<")):
+                    if op in v:
+                        where.append(f"CAST(json_extract(files.fm, {jp}) AS TEXT) {sym} ?")
+                        args.append(str(v[op]))
+            else:
+                vals = [str(x) for x in (v if isinstance(v, list) else [v])]
+                if not vals:
+                    raise StoreError(f"filter {k}: empty list")
+                where.append(f"EXISTS (SELECT 1 FROM json_each(files.fm, {jp}) je WHERE CAST(je.value AS TEXT) "
+                             f"IN ({','.join('?' * len(vals))}))")
+                args += vals
+        if path:
+            p = path.lstrip("/")
+            where.append("sec.path >= ? AND sec.path < ?")
+            args += [p, p + "\U0010ffff"]
+        if changed_after:
+            where.append("files.changed >= ?"); args.append(_date_epoch(changed_after, "changed_after") + 86400)
+        if changed_before:
+            where.append("files.changed < ?"); args.append(_date_epoch(changed_before, "changed_before"))
+        limit = max(1, min(limit, 50))
+        sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                         snippet(sec, 3, '**', '**', '…', 16), bm25(sec, 0, 3.0, 4.0, 1.0, 2.0) AS rank,
+                         files.fm, files.changed
+                  FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
+                  WHERE sec MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?"""
+        with self.mu:
+            try:
+                rows = self.db.execute(sql, [q, *args, limit * 10 if per_file else limit * 3]).fetchall()
+            except sqlite3.OperationalError as e:
+                raise StoreError(f"search failed: {e}")
+        scored = []
+        for r in rows:
+            low, d = False, (demote or {}).get(r[0]) or {}
+            if d:
+                fm = json.loads(r[9]) if r[9] else {}
+                low = any(fnmatch.fnmatch(r[1], g) for g in d.get("paths") or []) or any(
+                    str(fm.get(k)) in [str(x) for x in (v if isinstance(v, list) else [v])]
+                    for k, v in (d.get("where") or {}).items())
+            scored.append(((low, r[8]), r))
+        scored.sort(key=lambda x: x[0])        # demoted pages after every other hit, each group by bm25
+        out, by_file = [], {}
+        for _, r in scored:
+            key = (r[0], r[1])
+            if per_file and key in by_file:
+                if len(by_file[key]["also"]) < 5:
+                    by_file[key]["also"].append({"heading": r[2], "lines": f"{r[3]}-{r[4]}"})
+                continue
+            hit = {"store": r[0], "path": r[1], "title": r[5], "heading": r[2], "lines": f"{r[3]}-{r[4]}",
+                   "snippet": r[7].replace("\n", " "), "revision": r[6],
+                   "changed": time.strftime("%Y-%m-%d", time.gmtime(r[10])) if r[10] else None, "also": []}
+            by_file[key] = hit
+            out.append(hit)
+        out = out[:limit]
+        for h in out:
+            if not h["also"]:
+                del h["also"]
+        return out
+
+    def listing(self, store: str, prefix: str = "") -> list[dict]:
+        p = prefix.lstrip("/")
+        with self.mu:
+            rows = self.db.execute("SELECT path, title, size, changed FROM files WHERE store=? AND path >= ? AND "
+                                   "path < ? ORDER BY path", (store, p, p + "\U0010ffff")).fetchall()
+        return [{"path": r[0], "title": r[1], "size": r[2],
+                 "changed": time.strftime("%Y-%m-%d", time.gmtime(r[3])) if r[3] else None} for r in rows]
+
+    def stats(self, store: str) -> tuple[int, int]:
+        with self.mu:
+            r = self.db.execute("SELECT count(*), coalesce(sum(size),0) FROM files WHERE store=?", (store,)).fetchone()
+        return r[0], r[1]
+
+
+def scope_span(text: str, heading: str | None, lines: str | None) -> tuple[int, int]:
+    """Lines (1-based, inclusive) of the whole file, one section, a range like '40-80', '120-' (to the end) or '-15'
+    (the first 15), or a range within a section (heading and lines together: the overlap)."""
+    total = len(text.split("\n"))
+    lo, hi = section_span(text, heading) if heading else (1, total)
+    if not lines:
+        return lo, hi
+    m = re.fullmatch(r"\s*(\d*)\s*(-\s*(\d*)\s*)?", lines)
+    if not m or not (m.group(1) or m.group(3)):
+        raise StoreError("lines must look like '40-80', '120-' (to the end), '-15' (the first 15) or '82' (one line)")
+    a = max(1, int(m.group(1))) if m.group(1) else 1
+    b = int(m.group(3)) if m.group(3) else (total if m.group(2) else a)
+    if a > total:
+        raise StoreError(f"the file has {total} lines")
+    b = min(total, b)
+    if b < a:
+        raise StoreError(f"empty line range {lines!r}")
+    if heading:
+        if b < lo or a > hi:
+            raise StoreError(f"lines {lines!r} are outside section {heading!r} (lines {lo}-{hi})")
+        a, b = max(a, lo), min(b, hi)
+    return a, b
+
+
+def read_view(text: str, revision: str, heading: str | None, lines: str | None, max_chars: int) -> dict:
+    """Numbered lines of the whole file, one section, or a line range, capped at max_chars."""
+    all_lines = text.split("\n")
+    total = len(all_lines)
+    lo, hi = scope_span(text, heading, lines)
+    out, size, last = [], 0, lo - 1
+    for n in range(lo, hi + 1):
+        row = f"{n:>5}\t{all_lines[n - 1]}"
+        if size + len(row) + 1 > max_chars and out:
+            break
+        out.append(row)
+        size += len(row) + 1
+        last = n
+    res = {"revision": revision, "total_lines": total, "total_bytes": len(text.encode()), "lines": f"{lo}-{last}",
+           "text": "\n".join(out)}
+    if last < hi:
+        res["truncated"] = f"stopped at line {last} (size cap); continue with lines='{last + 1}-{hi}'"
+    return res

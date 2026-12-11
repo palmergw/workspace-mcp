@@ -1,0 +1,192 @@
+# Operating workspace-mcp
+
+How to run and configure the service and look after it. For what it is and how to deploy it, see the
+[README](../README.md).
+
+## Access model
+
+**The service is not an access boundary.** An MCP gateway in front of it decides who may reach the service and
+which tools each caller may use. Every caller the service accepts sees every store it serves. Neither git
+permissions nor paths inside a repo decide who sees what.
+
+- **A narrower audience gets its own instance.** Run a second instance (`WS_INSTANCE`, its own data volume) with
+  its own stores, behind its own gateway route, and have the gateway grant that route only to that audience.
+- **Network-restrict the service** so only the gateway can reach it. A direct token is for small setups and
+  service accounts, such as a gardener agent.
+- **What the service refuses applies to every caller**, because it protects the knowledge, not a caller's rights:
+  - writes to mirrors (only their sync job writes them) and to archived stores;
+  - direct changes to protected pages: `store.yaml`, the folders it lists under `protected` (default
+    `handbook/`), and the conventions and rules pages it names. These change by pull request: an owner's, or an
+    agent's `propose=true`;
+  - writes that look like secrets;
+  - symlinked paths.
+- **Identity is for attribution.** It becomes the commit author and the `Client:`, `Via:` and `Run:` trailers:
+
+| Way in | Config | Who the caller is | May set `X-Agent-Run` |
+|---|---|---|---|
+| Gateway-signed JWT | `WS_JWT_JWKS_URL`, `WS_JWT_ISSUER`, `WS_JWT_AUDIENCE`, `WS_JWT_USER_CLAIM` (default `sub`) | the user claim. The client comes from `client_id`, `azp` or `appid`, else `X-Workspace-Client` | yes |
+| Gateway token + header | `WS_GATEWAY_TOKEN_<NAME>`; `WS_USER_HEADER` (default `x-workspace-user`), `WS_CLIENT_HEADER` | the header the gateway sets (`[\w.@+-]{1,128}`) | yes |
+| Direct token | `WS_TOKEN_<NAME>` | `<name>` | no: the service issues run IDs from the `run` label |
+
+### Behind LiteLLM
+
+LiteLLM's `mcp_jwt_signer` guardrail signs every upstream MCP call with a short-lived RS256 JWT, and publishes
+its keys at `/.well-known/jwks.json`.
+
+```yaml
+# LiteLLM config.yaml
+mcp_servers:
+  knowledge:
+    url: https://knowledge.internal.example/mcp
+    transport: http
+    extra_headers: [x-agent-run]          # let harnesses pass a run ID through
+guardrails:
+  - guardrail_name: mcp-jwt-signer
+    litellm_params: {guardrail: mcp_jwt_signer, mode: pre_mcp_call, default_on: true,
+                     issuer: "https://litellm.internal.example", audience: "knowledge-mcp", ttl_seconds: 300}
+```
+
+```sh
+# workspace-mcp
+WS_JWT_JWKS_URL=https://litellm.internal.example/.well-known/jwks.json
+WS_JWT_ISSUER=https://litellm.internal.example
+WS_JWT_AUDIENCE=knowledge-mcp
+WS_JWT_USER_CLAIM=sub          # LiteLLM puts the end user here
+```
+
+Use LiteLLM's MCP access groups and tool permissions to choose which users and teams may use the `knowledge`
+server, and which of its tools.
+
+## Configuration
+
+Environment variables (`from_env` in `workspace/server.py` has the full list):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WS_DATA` | `/data` | Clones, search index (`index/index.sqlite`), git HOME, known_hosts, instance lock |
+| `WS_REGISTRY` | none | Store registry: a git URL (`url#branch`) or a path; reread every sync |
+| `WS_STORES` | none | `name=url[#branch];…` for deployments without a registry |
+| `WS_INSTANCE` | `default` | Serve only registry entries with this `instance` |
+| `WS_GITHUB_APP_ID`, `WS_GITHUB_APP_KEY_B64`, `WS_GITHUB_API_URL` | none | git over https with App installation tokens (GHES: `https://host/api/v3`). The App needs Contents and Pull requests: read and write |
+| `WS_GIT_SSH_KEY_B64[_<STORE>]` | none | git over ssh with a deploy key |
+| `WS_ALLOWED_HOSTS` | localhost | Host headers accepted (DNS-rebinding protection): set it to the public host name |
+| `WS_SYNC_SECONDS` | 60 | Pull interval |
+| `WS_HEALTH_MAX_AGE` | max(300, 5×sync) | Seconds without a good sync before `/healthz` fails |
+| `WS_GC_HOURS` | 24 | `git gc` interval per clone (automatic maintenance is off) |
+| `WS_MAX_CHARS` | 40000 | Cap on a `read` response: keep it below the client model's tool-result limit |
+| `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
+| `WS_INSTRUCTIONS_MAX_CHARS` | 12000 | Cap on the whole instruction text; stores past it are summarised |
+| `WS_LARGE_FILES` | 2000 | File count from which `stores` calls a store large (a placeholder; calibrate it) |
+
+### store.yaml (in each store repo; changed by pull request)
+
+```yaml
+kind: workspace                  # or mirror
+writer: workspace-mcp
+purpose: one line: what the store covers (scopes its operating rules)
+conventions: handbook/start-here.md      # its '## Must' section is served to agents; the page is protected
+rules: handbook/operating-rules.md       # same
+protected: [handbook/]           # folders (end in /) and pages that change only by pull request
+page_budget_kb: 20               # writes past it return a warning
+instructions: full               # full | summary (default: full if searched by default)
+secret_scan: true
+search:
+  default: true                  # searched when the caller names no stores
+  exclude: ['bench/*']           # never indexed (still readable)
+  demote: {paths: ['*-log.md'], where: {status: [retired]}}   # listed after every other hit
+  meta_fields: [tags, aliases, owner, system]                 # frontmatter fields matched by search
+```
+
+The older `access:` block (read/write lists of identities) is ignored. Each folder under its `access.paths` is
+treated as protected.
+
+### Server instructions
+
+On connect, every client gets one instruction text: how to use the tools, then one block per store. A `full`
+store's block holds its purpose and the verbatim `## Must` sections of its conventions and rules pages. A
+`summary` store's block is one line, and the service returns its rules with each caller's first read or write
+there (once per caller, client and store every 12 hours). Large mirrors should be `summary`.
+
+### Registry (`stores/<name>.yaml`)
+
+The service reads `repo`, `branch`, `default_search`, `instructions`, `archived` and `instance`. The provisioning
+job reads `kind`, `writer`, `owners`, `readers` and `purpose`. See
+[`provision/registry-example/`](../provision/registry-example).
+
+## Repos: one per team and concern
+
+A repo is a unit of ownership and writing, not of access:
+
+| Store | Repo | Writer |
+|---|---|---|
+| Team workspace | `kw-<team>-workspace` | the service (people and agents) |
+| Docs mirror | `kw-<source>-docs` | that source's sync job (a GitHub App) |
+| Backlog mirror | `kw-backlog` (one; split only if one sync job can't keep up) | backlog sync job |
+| Org-wide practice | `kw-org-<topic>` | the service; owners are the practice's owners |
+
+Add a repo for a new owner or a new writer, never to restrict who reads: that is the gateway's job, or a
+separate instance's. Search large mirrors only when named (`default_search: false`), so they don't swamp the
+workspaces' rankings, and make them `instructions: summary`.
+
+**Creating a store:** open a pull request that adds `stores/<name>.yaml` to the registry. CI runs `provision.py`
+as a plan, and applies it on merge:
+1. It creates the repo: a workspace from the store template, a mirror empty.
+2. It names the owners team in CODEOWNERS.
+3. It applies a ruleset to the default branch. On a workspace, only the service's App pushes directly and
+   everyone else goes through reviewed pull requests. On a mirror, only its sync App pushes. Neither allows
+   force-push or deletion.
+4. It grants the teams access.
+
+Within a minute the service rereads the registry and starts serving the store, with no deploy. The Apps are
+installed once on the organisation, so a new repo needs no keys or per-store secrets.
+
+## Monitoring
+
+- **Endpoints:**
+  - `/livez`: the process can start git. Use it for Docker's health check.
+  - `/healthz`: every store had a good sync within `WS_HEALTH_MAX_AGE`, no store's last push failed, and the
+    registry loaded. Use it for monitoring.
+  - `/status`: JSON per store.
+  - `/metrics`: Prometheus metrics: up, sync age, failing pushes, push races, files, tool calls by result,
+    instruction size.
+  - Alert on `workspace_up == 0` or `workspace_store_sync_age_seconds > 300`.
+- **Audit:** one JSON line per tool call, reads included, on logger `workspace-mcp.audit`. Fields: `user`,
+  `client`, `via`, `tool`, `store`, `path`, `ok`, `ms`, `run`, `commit`, `error`. Ship stdout to the log platform.
+
+## Capacity and scaling
+
+- **One process per data volume** (a lock in `WS_DATA`). To scale, shard stores across instances; never run two
+  instances on one volume.
+- **Writes** take about 3 s at the median (fetch, commit, push), so one repo takes about 20 writes a minute. When
+  two writers race, the loser is told to re-read. A race isn't counted as a push failure.
+- **Index:** SQLite FTS5 at `WS_DATA/index/index.sqlite`, refreshed from the git diff after each write and sync.
+  At 30,000 files: full rebuild 5.6 s, refresh 10 ms, query 50 ms. To force a rebuild, delete the file and
+  restart. Consider another engine past about 500,000 sections, or once a rebuild takes over 10 minutes.
+- **Processes:** keep `init: true` (git's helper processes must be reaped) and a `pids_limit`. Automatic git
+  maintenance is off, and `git gc` runs every `WS_GC_HOURS`.
+
+## Runbooks
+
+- **Review a proposal.** An agent's `propose=true` change arrives as a pull request from `propose/<run>`
+  (with a GitHub App), or as a pushed branch plus a link that opens one. Review and merge it like any pull
+  request. The service serves the merged text within a minute. To reject it, close the pull request and delete
+  the branch.
+- **Undo an agent's work.** The agent runs `revert` with its `commits` or run ID. A person uses
+  `python -m workspace.cli runs --store S` to find the run, then
+  `python -m workspace.cli revert --store S --run label~abc123`. Set `WS_URL` and `WS_TOKEN`; the CLI lists
+  what it will undo and asks before reverting.
+- **Garden.** `python -m workspace.cli garden <clone>` lists pages over budget, stale `verified` dates, missing
+  titles and broken links. Run it on a schedule with a gardener agent (a direct token) that fixes what it finds.
+- **Remove content from history (a leaked secret, personal data):**
+  1. Rotate the secret first. Removing it doesn't undo the exposure.
+  2. Set the store `archived: true` in the registry, so writes stop within a minute.
+  3. In a fresh mirror clone (`git clone --mirror`), rewrite history with
+     `git filter-repo --replace-text expr.txt` (or `--invert-paths --path <file>`). Force-push with an admin
+     bypass of the ruleset.
+  4. On GHES, ask the admins to purge cached refs and run repository GC.
+  5. Stop the service, delete the store's clone (`WS_DATA/stores/<name>`) and the index
+     (`WS_DATA/index/index.sqlite*`), and start it. Both rebuild from the cleaned remote.
+  6. Unarchive the store, and tell everyone with a clone to re-clone. Revisions of rewritten files change, so
+     agents re-read them. Commit IDs from before the rewrite are gone, so old run IDs can't be reverted.
+- **Rotate the App key.** Generate a new private key in the App's settings, update `WS_GITHUB_APP_KEY_B64`,
+  restart, then delete the old key.

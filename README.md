@@ -1,0 +1,179 @@
+# workspace-mcp
+
+Shared, versioned memory for AI agents and the people they work with. Knowledge lives as markdown in git
+repos ("stores"). This service puts one MCP server in front of them, so any MCP client (Claude Code, Copilot,
+Cursor, an internal agent) can search, read and edit that knowledge, and every change stays reviewable and
+reversible:
+
+- **Agents search before they act and write back what they learn.** That covers facts, current state and why,
+  gotchas, runbooks and decisions, so the next agent, on another machine next month, starts from it.
+- **Every edit is a git commit by the person behind it.** Trailers record the client and the agent task (the
+  *run*), so one bad task can be undone as a unit.
+- **The rules agents must follow live in the stores.** Each store has a handbook that only reviewed pull requests
+  can change. The service copies their `## Must` sections into its MCP instructions, so every client gets them on
+  connect.
+- **People keep using git.** They browse on GitHub, review proposals as pull requests, and clone a store to grep
+  it.
+
+It's one small Python process: the MCP SDK, git, and SQLite full-text search. It needs no database, and its
+volume is only a cache that git can rebuild.
+
+```
+ agents & people ──► MCP gateway ──► workspace-mcp ──► store repos (GitHub / GHES)
+ (MCP clients)       who may call     search · read ·    kw-<team>-workspace   written by the service
+                     which tools      edit · undo        kw-<source>-docs      mirrors, written by sync jobs
+```
+
+## How it's used
+
+### By agents
+
+| Tool | What it does |
+|---|---|
+| `stores` | Lists the stores: kind (workspace or mirror), whether it's writable, protected folders, size, purpose, and its rules pages |
+| `search` | Ranked keyword search with one hit per page. Filters by store, folder, frontmatter fields (a value, a list, a date range) and change date |
+| `read` | A whole page, one section (`heading=`) or lines (`lines='40-80'`), with a `revision` |
+| `list` | Files under a folder, with titles, sizes and dates |
+| `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit |
+| `create`, `delete` | Adds or removes a page |
+| `history` | Recent commits by page, author or run |
+| `revert` | Undoes commits or a whole run as one new commit |
+
+- **Runs:** an agent passes a short `run` label on its first write and gets back a run ID (`label~abc123`). It
+  passes that ID on its later writes, so `revert run=<ID>` undoes the whole task.
+- **Conflicts:** an edit made against an out-of-date revision is refused, and the agent re-reads and redoes it.
+  An agent's own back-to-back edits to one page are allowed.
+- **Proposals:** protected pages (the handbook, the rules) can't be edited directly. Sending the same `edit`,
+  `create` or `delete` with `propose=true` puts the change on a `propose/<run>` branch and opens a pull request
+  for the store's owners. Without a GitHub App, it returns the link that opens one. All proposals in one run
+  share a branch, so they land in one pull request.
+- **Refused for everyone:** writes that look like secrets (keys, tokens, passwords), and writes to mirrors and
+  archived stores.
+
+### By people
+
+- **Browse and review in GitHub.** History, blame and diffs are ordinary git. Proposals arrive as pull requests,
+  with CODEOWNERS naming the reviewers.
+- **Undo without an MCP client:** `python -m workspace.cli runs --store S` lists recent runs, and
+  `python -m workspace.cli revert --store S --run ID` undoes one.
+- **Garden:** `python -m workspace.cli garden <clone>` lists pages over the size budget, stale `verified` dates,
+  missing titles and broken links.
+- **Owners change protected pages by merging a pull request.** That covers `store.yaml`, `handbook/` and the rules
+  pages.
+
+### A store
+
+A store is a git repo of markdown with a `store.yaml` at the root. A new workspace store starts from
+[`provision/store-template/`](provision/store-template):
+
+```
+store.yaml                    kind, purpose, which pages hold the rules, protected folders, search settings
+handbook/start-here.md        page conventions; its '## Must' section is served to every agent
+handbook/operating-rules.md   how to act on the systems the store covers; '## Must' served too
+CODEOWNERS                    who reviews proposals and handbook changes
+<anything>/*.md               the knowledge: one page per system, decision or runbook, with frontmatter
+```
+
+A **mirror** is a read-only store that a sync job fills from somewhere else (docs in another repo, a backlog).
+Agents search it beside the workspaces but can't write to it.
+
+## Quick start (local, about 5 minutes)
+
+1. Make a store from the template:
+
+   ```sh
+   git init -q --bare /tmp/kb/team.git
+   git clone -q /tmp/kb/team.git /tmp/kb/seed && cp -r provision/store-template/. /tmp/kb/seed/
+   git -C /tmp/kb/seed add -A && git -C /tmp/kb/seed commit -qm "New store" && git -C /tmp/kb/seed push -q origin HEAD:main
+   ```
+
+2. Build the image and run it as you, so it can push to the repo in your folder. Its data goes in a folder you
+   own too:
+
+   ```sh
+   docker build -t workspace-mcp .
+   mkdir -p /tmp/kb/data
+   docker run -d --name kb --init -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
+     -v /tmp/kb:/kb -v /tmp/kb/data:/data \
+     -e WS_STORES="team=file:///kb/team.git" -e WS_TOKEN_ME="$(openssl rand -hex 24 | tee /tmp/kb/token)" \
+     workspace-mcp
+   ```
+
+3. Check it, then connect a client:
+
+   ```sh
+   WS_URL=http://127.0.0.1:8080/mcp WS_TOKEN=$(cat /tmp/kb/token) python -m workspace.cli check --write
+   claude mcp add --transport http knowledge http://127.0.0.1:8080/mcp --header "Authorization: Bearer $(cat /tmp/kb/token)"
+   ```
+
+   (`workspace.cli` needs `pip install -r requirements.txt`.)
+
+## Deploying
+
+**Image.** CI publishes `ghcr.io/palmergw/workspace-mcp` on every push to `main` (tags `main` and
+`sha-<commit>`) and on version tags (`2.0.0`, `latest`). Pin a digest in production. You can also build the
+`Dockerfile` yourself: Python 3.13 Alpine, git and the MCP SDK, run as uid 65534.
+
+**Shape.** Run one container per instance, with a volume on `/data` and port 8080 behind your reverse proxy and
+MCP gateway. [`examples/docker-compose.yml`](examples/docker-compose.yml) is a complete starting point. Keep
+`init: true`, so git's helper processes are reaped. Run exactly one process per data volume (a lock enforces
+this). To scale, shard stores across instances.
+
+**Access.** The service is not an access boundary. An MCP gateway in front of it decides who may connect and
+which tools each caller may use; a read-only role, for example, gets `stores`, `search`, `read`, `list` and
+`history`. Every caller the service accepts sees every store it serves. An audience that needs different
+content gets its own instance behind its own gateway route. The service uses identity only for attribution. It
+takes identity from the first of these that is configured:
+
+| Way in | Configure | Identity |
+|---|---|---|
+| A gateway-signed JWT (LiteLLM `mcp_jwt_signer`) | `WS_JWT_JWKS_URL`, `WS_JWT_ISSUER`, `WS_JWT_AUDIENCE` | the `sub` claim (`WS_JWT_USER_CLAIM`) |
+| A gateway token plus a user header | `WS_GATEWAY_TOKEN_<NAME>` | the `X-Workspace-User` header |
+| Direct bearer tokens (small setups, service accounts) | `WS_TOKEN_<NAME>` | `<name>` |
+
+**Git access.** Use a GitHub App for an organisation. Install it once on the org with Contents and Pull requests
+read/write, and set `WS_GITHUB_APP_ID`, `WS_GITHUB_APP_KEY_B64`, and on GHES `WS_GITHUB_API_URL`. With the App,
+store URLs are `https://`, new repos need no keys, and proposals open their own pull requests. A small setup can
+use one deploy key per repo over ssh instead (`WS_GIT_SSH_KEY_B64[_<STORE>]`).
+
+**Stores.** List the stores in `WS_STORES` (`name=url[#branch];...`), or point `WS_REGISTRY` at a registry repo
+with one `stores/<name>.yaml` per store. The service rereads the registry every sync, so adding a store needs no
+deploy. [`provision/`](provision) holds the job that creates each registered repo from the template and sets its
+ruleset, CODEOWNERS and team access. Run it in CI on the registry repo; see
+[`provision/registry-example/`](provision/registry-example).
+
+**After a deploy**, run `python -m workspace.cli check` (add `--write` for the write path) and monitor
+`/healthz`. It fails when a store hasn't synced for 5 minutes, a push is failing, or the registry won't load.
+`/status` (JSON) and `/metrics` (Prometheus) say which.
+
+**Upgrades and rollback.** Deploy the new image. On first start the service updates or rebuilds its search index
+from git, which takes seconds. To roll back, deploy the previous image. If the index schema changed, also delete
+`/data/index/`.
+
+Full configuration, `store.yaml` and registry formats, the LiteLLM setup, monitoring, scaling and runbooks
+(removing a leaked secret from history, rotating the App key) are in [docs/operations.md](docs/operations.md).
+
+## Developing
+
+```sh
+uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests   # ~15 s
+WS_SLOW=1 ...                                                                              # + 30,000-file index test
+```
+
+| Path | Contents |
+|---|---|
+| `workspace/server.py` | MCP tools, HTTP endpoints, configuration (`from_env`) |
+| `workspace/store.py` | git, edits, proposals, secret scan, search index |
+| `workspace/auth.py` | callers: JWT, gateway header, direct token |
+| `workspace/registry.py` | the store registry, GitHub App tokens and pull requests |
+| `workspace/cli.py` | `runs`, `history`, `revert`, `garden`, `check` |
+| `provision/` | repo provisioning job, store template, example registry |
+
+Tests use local bare repos as the remote and need only git. CI runs them, the slow test and an image build on
+every push.
+
+## Status
+
+Version 2.0.0 (see [CHANGELOG.md](CHANGELOG.md)). Version 1 has run as a single-team pilot since 2026-11. It hasn't run at
+organisation scale: before relying on it there, measure the large-store threshold and search quality with a
+pilot team.

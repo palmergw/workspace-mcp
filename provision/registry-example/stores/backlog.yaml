@@ -1,0 +1,8 @@
+# The VersionOne backlog mirror: large, so searched only when named and summarised in the instructions.
+repo: https://ghes.example.com/knowledge/kw-backlog.git
+kind: mirror
+writer: backlog-sync
+owners: platform-kw-owners
+purpose: VersionOne epics, stories and defects, one page per item, refreshed hourly
+default_search: false
+instructions: summary

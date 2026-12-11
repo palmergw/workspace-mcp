@@ -1,0 +1,36 @@
+# Changelog
+
+## 2.0.0 (2026-12-10)
+
+Ready for an organisation behind an MCP gateway.
+
+- **Access moves upstream.** An MCP gateway decides who reaches the service and which tools they may call; every
+  accepted caller sees every store. Identity, from a gateway-signed JWT, a gateway token plus a user header, or a
+  direct token, is used for attribution. Only gateway callers may set `X-Agent-Run`. `store.yaml` `access` lists
+  are ignored; their `access.paths` folders stay protected.
+- **Protected pages** (`store.yaml`, `handbook/`, the guidance pages) change only by pull request. Agents propose
+  with `propose=true` on `edit`, `create` or `delete`: the change goes to a `propose/<run>` branch and, with a
+  GitHub App, a pull request.
+- **Refused for everyone:** symlinked paths (never followed or indexed), and writes that look like secrets.
+- **Edits:** `edits=[...]` applies several changes atomically in one commit. `old_string`/`old_text` aliases are
+  accepted. A stale revision is accepted when every later commit is the caller's own run. The stale error no
+  longer echoes the current revision. `heading` with `lines`, and `lines='-15'`, both work. Writes over the page
+  budget return a warning.
+- **Search:** the index persists on the volume and refreshes from the git diff (30,000 files: 5.6 s rebuild,
+  10 ms refresh). One hit per page, with `also`. Adds path, list, range and date filters, and frontmatter meta
+  fields. Each store can set exclude, demote and default.
+- **Instructions:** each store is full or summary, under a total cap. A summary store's rules come with each
+  caller's first read or write there.
+- **Stores:** from a registry (git or path) reread every sync, with per-instance selection and GitHub App
+  installation tokens. `provision/` creates repos, rulesets, CODEOWNERS and team access.
+- **Operations:**
+  - `/livez`, `/healthz` (sync age, failing pushes, registry), `/status`, `/metrics`;
+  - a JSON audit line per tool call;
+  - a single-instance lock;
+  - scheduled `git gc` with automatic maintenance off.
+- **CLI:** `runs`, `history`, `revert` over MCP; `garden`; `check` after a deploy.
+
+## 1.x (2026-11)
+
+A single-team pilot: token access lists in `store.yaml`, MCP spec 2026-07-28 with older clients still
+supported, run IDs issued by the service, and guidance served from protected pages.

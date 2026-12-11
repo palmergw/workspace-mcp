@@ -1,0 +1,5 @@
+# The provisioning job keeps the owners team on this repo. Owners review every pull request; agents and people
+# write pages through workspace-mcp, which pushes directly (the ruleset lets only its App bypass review).
+*                @ORG/OWNERS-TEAM
+/store.yaml      @ORG/OWNERS-TEAM
+/handbook/       @ORG/OWNERS-TEAM
