@@ -38,7 +38,8 @@ Rebuilt after every sync and write, so a change reaches new clients within WS_SY
 """
 from __future__ import annotations
 
-import base64, dataclasses, fcntl, json, logging, os, re, secrets, subprocess, threading, time, urllib.parse
+import argparse, base64, dataclasses, getpass, json, logging, os, re, secrets, subprocess, sys, threading, time, \
+    urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -128,7 +129,7 @@ def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, d
                 continue
             entry, note, body = {"path": str(path), "inlined": False}, "", ""
             try:
-                rel = str(s.safe(str(path)).relative_to(s.path))
+                rel = s.rel(str(path))
                 if not (s.path / rel).is_file():
                     note = "page missing"
                 else:
@@ -208,11 +209,12 @@ class Service:
                  instructions_max: int = 12000, health_max_age: float = 300,
                  make_store: Callable[[StoreSpec], Store] | None = None,
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
-                 client_caps: list[tuple[str, int]] | None = None):
+                 client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
         self.client_caps = client_caps or []
+        self.local_user = local_user       # stdio: one person on their own machine, no tokens
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
         if rules_delivery not in RULES_DELIVERY:
             raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
@@ -236,6 +238,10 @@ class Service:
 
     # ---- identity ------------------------------------------------------------------------------
     def identity(self, ctx: Context) -> Identity:
+        if self.local_user:
+            info = getattr(getattr(ctx.session, "client_params", None), "client_info", None)
+            client = re.sub(r"[^\w.@+\-: /()]", "_", getattr(info, "name", None) or "unknown")[:100] or "unknown"
+            return Identity(name=self.local_user, client=client)
         headers = {k.lower(): v for k, v in (ctx.headers or {}).items()}
         try:
             caller = self.auth.authenticate(headers)
@@ -555,7 +561,7 @@ class Service:
         r = self.with_rules(who, [s.name], {"store": store, "path": path})
         budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
         out = {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
-        rel = str(s.safe(path).relative_to(s.path))
+        rel = s.rel(path)
         lo, hi = (int(x) for x in out["lines"].split("-"))
         out.update(s.links(rel, head, text, (lo, hi) if (heading or lines) else None, heading))
         if heading:
@@ -853,11 +859,25 @@ def asgi(svc: Service, mcp: MCPServer):
     return app
 
 
-def from_env() -> tuple[Service, list[str]]:
-    data = Path(os.environ.get("WS_DATA", "/data"))
-    (data / "home").mkdir(parents=True, exist_ok=True)
-    os.environ["HOME"] = str(data / "home")
-    keydir = Path(os.environ.get("WS_KEY_DIR", "/tmp"))
+def default_data(stdio: bool) -> Path:
+    """WS_DATA, else /data for the service, or a folder in the user's home for a personal (stdio) instance."""
+    if os.environ.get("WS_DATA"):
+        return Path(os.environ["WS_DATA"])
+    if not stdio:
+        return Path("/data")
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "workspace-mcp"
+
+
+def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
+    """stdio: a personal instance, launched by its one user's MCP client. It uses that user's own git credentials
+    (HOME is left alone), needs no tokens, and attributes every write to WS_USER (default: the login name)."""
+    data = default_data(stdio)
+    if not stdio:
+        (data / "home").mkdir(parents=True, exist_ok=True)
+        os.environ["HOME"] = str(data / "home")
+    import tempfile
+    keydir = Path(os.environ.get("WS_KEY_DIR", tempfile.gettempdir()))
 
     app = None
     if os.environ.get("WS_GITHUB_APP_ID"):
@@ -915,7 +935,8 @@ def from_env() -> tuple[Service, list[str]]:
         jwt_cfg = JwtConfig(os.environ["WS_JWT_JWKS_URL"], os.environ["WS_JWT_ISSUER"], os.environ["WS_JWT_AUDIENCE"],
                             os.environ.get("WS_JWT_USER_CLAIM", "sub"), name=os.environ.get("WS_JWT_NAME", "gateway"))
     try:
-        auth = Auth(tokens, gateways, jwt_cfg, os.environ.get("WS_USER_HEADER", "x-workspace-user").lower(),
+        auth = Auth(tokens or ({"local": secrets.token_hex(16)} if stdio else {}), gateways, jwt_cfg,
+                    os.environ.get("WS_USER_HEADER", "x-workspace-user").lower(),
                     os.environ.get("WS_CLIENT_HEADER", "x-workspace-client").lower())
     except ValueError as e:
         raise SystemExit(str(e))
@@ -935,8 +956,28 @@ def from_env() -> tuple[Service, list[str]]:
                   instructions_max=int(os.environ.get("WS_INSTRUCTIONS_MAX_CHARS", "12000")),
                   health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
                   make_store=make_store, registry=registry,
-                  rules_delivery=delivery, client_caps=caps)
+                  rules_delivery=delivery, client_caps=caps,
+                  local_user=(os.environ.get("WS_USER") or getpass.getuser()) if stdio else None)
     return svc, hosts
+
+
+def _try_lock(fh) -> bool:
+    """An exclusive lock the OS drops when the process dies: flock on POSIX, msvcrt on Windows."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
 
 
 def single_instance(data: Path):
@@ -944,21 +985,35 @@ def single_instance(data: Path):
     stores, never by sharing a volume."""
     try:
         data.mkdir(parents=True, exist_ok=True)
-        fh = open(data / ".lock", "w")
+        fh = open(data / ".lock", "a+")
     except PermissionError:
-        raise SystemExit(f"{data} is not writable by uid {os.getuid()}: give the volume to that user (the image "
-                         f"runs as 65534), or mount a folder the --user you run as owns")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise SystemExit(f"another workspace-mcp holds {data}/.lock")
+        uid = f"uid {os.getuid()}" if hasattr(os, "getuid") else "this user"
+        raise SystemExit(f"{data} is not writable by {uid}: give the volume to that user (the image runs as "
+                         f"65534), or mount a folder the --user you run as owns")
+    if not _try_lock(fh):
+        fh.close()
+        raise SystemExit(f"another workspace-mcp holds {data / '.lock'}")
     return fh
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    lock = single_instance(Path(os.environ.get("WS_DATA", "/data")))
-    svc, hosts = from_env()
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(prog="workspace.server", description="workspace-mcp: knowledge stores over MCP")
+    ap.add_argument("--stdio", action="store_true",
+                    help="serve one person over stdin/stdout (launched by their MCP client): no port, no token")
+    ap.add_argument("--store", action="append", default=[], metavar="NAME=URL[#BRANCH]",
+                    help="a store to serve (repeatable); adds to WS_STORES")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    # stdout is the protocol channel under --stdio: logs go to stderr (basicConfig's default) either way.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                        stream=sys.stderr)
+    if a.store:
+        os.environ["WS_STORES"] = ";".join(filter(None, [os.environ.get("WS_STORES", ""), *a.store]))
+    lock = single_instance(default_data(a.stdio))
+    svc, hosts = from_env(stdio=a.stdio)
     t0 = time.monotonic()
     svc.sync_all()
     log.info("first sync took %.1fs", time.monotonic() - t0)
@@ -974,6 +1029,11 @@ def main():
                 svc.gc_all()
                 last_gc = time.monotonic()
     threading.Thread(target=loop, daemon=True).start()
+    if a.stdio:
+        log.info("workspace-mcp %s over stdio for %s; stores: %s", VERSION, svc.local_user, sorted(svc.stores))
+        build_mcp(svc, hosts).run("stdio")
+        lock.close()
+        return
     log.info("workspace-mcp %s; stores: %s; auth: %s", VERSION, sorted(svc.stores), svc.auth.describe())
     uvicorn.run(asgi(svc, build_mcp(svc, hosts)), host="0.0.0.0", port=8080, log_level="warning",
                 proxy_headers=True, forwarded_allow_ips="*")

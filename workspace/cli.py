@@ -5,12 +5,14 @@
   python -m workspace.cli revert  --store S (--run ID | --commits C [C ...]) [--yes]
   python -m workspace.cli garden  CLONE [--budget-kb 20] [--stale-days 120] [--json]
   python -m workspace.cli check   [--store S] [--write [--folder _checks]]     after a deploy: exit 0 if all pass
+                                  [--stdio "python -m workspace.server --stdio --store me=URL"]
   python -m workspace.cli reviews --store S [--done KEY]                     what agents asked people to look at
 
 runs/history/revert/reviews talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
 WS_TOKEN (your gateway credential, or a direct token at home). revert lists what it will undo and asks first.
 check tests a running service as you: health, auth, tools, a read and a search; with --write it also creates,
-edits and reverts a page under --folder (two commits, no file left).
+edits and reverts a page under --folder (two commits, no file left). With --stdio it starts that command and checks
+it over stdin/stdout instead (a personal instance: no URL, no token).
 garden reads a local clone and needs no service: pages over the size budget, stale `verified` dates, missing
 titles and broken relative links. A scheduled gardener agent runs it and fixes what it finds.
 """
@@ -111,21 +113,10 @@ def cmd_reviews(a):
               f"Mark one done: reviews --store {a.store} --done KEY")
 
 
-def cmd_check(a):
+def http_checks(url: str, ok):
+    """What only the HTTP service has: its health endpoints, and refusing a caller without a credential."""
     import httpx2 as httpx
-    from mcp import Client
-    from mcp.client.streamable_http import streamable_http_client
-    from mcp.types import Implementation
-    url = os.environ.get("WS_URL", "http://localhost:8080/mcp")
-    tok = os.environ.get("WS_TOKEN") or sys.exit("set WS_TOKEN")
     base = url.rsplit("/mcp", 1)[0]
-    fails = []
-
-    def ok(name, cond, detail=""):
-        print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
-        if not cond:
-            fails.append(name)
-
     with httpx.Client(timeout=20) as h:
         try:
             ok("/livez", h.get(base + "/livez").status_code == 200)
@@ -137,10 +128,33 @@ def cmd_check(a):
                    headers={"Accept": "application/json, text/event-stream"})
         ok("no credential is refused", r.status_code in (401, 403), f"HTTP {r.status_code}")
 
+
+def cmd_check(a):
+    import httpx2 as httpx
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.types import Implementation
+    fails = []
+
+    def ok(name, cond, detail=""):
+        print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+        if not cond:
+            fails.append(name)
+
+    if a.stdio:
+        import shlex
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+        cmd = shlex.split(a.stdio, posix=os.name != "nt")
+        transport = lambda: stdio_client(StdioServerParameters(command=cmd[0], args=cmd[1:], env=dict(os.environ)))
+    else:
+        url = os.environ.get("WS_URL", "http://localhost:8080/mcp")
+        tok = os.environ.get("WS_TOKEN") or sys.exit("set WS_TOKEN")
+        transport = lambda: streamable_http_client(url, http_client=httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {tok}"}, timeout=60))
+        http_checks(url, ok)
+
     async def go():
-        http = httpx.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=60)
-        async with Client(streamable_http_client(url, http_client=http),
-                          client_info=Implementation(name="workspace-check", version="1")) as c:
+        async with Client(transport(), client_info=Implementation(name="workspace-check", version="1")) as c:
             async def tool(name, args):
                 r = await c.call_tool(name, args)
                 text = r.content[0].text
@@ -252,7 +266,9 @@ def main(argv=None):
     p = sub.add_parser("reviews"); p.add_argument("--store", required=True); p.add_argument("--done")
     p.set_defaults(fn=cmd_reviews)
     p = sub.add_parser("check"); p.add_argument("--store"); p.add_argument("--write", action="store_true")
-    p.add_argument("--folder", default="_checks"); p.set_defaults(fn=cmd_check)
+    p.add_argument("--folder", default="_checks")
+    p.add_argument("--stdio", metavar="COMMAND", help="start this personal instance and check it over stdio")
+    p.set_defaults(fn=cmd_check)
     a = ap.parse_args(argv)
     a.fn(a)
 

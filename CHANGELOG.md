@@ -29,6 +29,10 @@
   trailer; the result links to the run's changes. The `reviews` tool and `cli reviews --store S` list open requests
   (who, notes, compare link, pages) and unmerged `propose/*` branches; `--done KEY` closes one with an empty
   `Reviewed:` commit that records who.
+- **Personal instances.** `python -m workspace.server --stdio --store me=<url>` serves one person over stdio: no
+  port, token or App; git uses their own credentials and writes are attributed to `WS_USER` or the login name.
+  `cli check --stdio "<command>"` checks one. The instance lock falls back to `msvcrt` where there is no `fcntl`,
+  and store paths are `/`-separated on every OS, so the server can run on native Windows (not yet tested there).
 
 ## 2.0.0 (2026-12-10)
 

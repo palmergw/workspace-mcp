@@ -122,6 +122,29 @@ Agents search it beside the workspaces but can't write to it.
 
    (`workspace.cli` needs `pip install -r requirements.txt`.)
 
+## Your own instance (personal knowledge)
+
+A person's own notes belong in their own instance, not a shared one. It needs one repo (a private GitHub repo, or
+a bare repo on disk), no container, no port, no token and no GitHub App: the MCP client starts it over stdio, and
+git uses your own credentials (your SSH key or credential helper).
+
+```sh
+git clone https://github.com/<org>/workspace-mcp ~/workspace-mcp
+git init -q --bare --initial-branch=main ~/notes.git     # or create a private repo on GitHub
+git clone -q ~/notes.git /tmp/notes-seed && cp -r ~/workspace-mcp/provision/store-template/. /tmp/notes-seed/
+git -C /tmp/notes-seed add -A && git -C /tmp/notes-seed commit -qm "New store" && git -C /tmp/notes-seed push -q origin HEAD:main
+claude mcp add my-notes -- uv run -q --directory ~/workspace-mcp --no-project --with-requirements requirements.txt \
+  python -m workspace.server --stdio --store me=$HOME/notes.git
+```
+
+Other clients take the same command and arguments in their MCP config (Copilot CLI: a `"type": "local"` server
+in `~/.copilot/mcp-config.json`). Writes are attributed to `WS_USER`, or your login name. Clones and the index go
+in `WS_DATA` (default `~/.local/share/workspace-mcp`, `%LOCALAPPDATA%\workspace-mcp` on Windows); give each
+instance its own. To check one: `python -m workspace.cli check --write --stdio "<the command above>"`.
+
+Several small instances side by side are fine: a team's shared one over HTTP and your own over stdio, each
+connected to your client under its own name.
+
 ## Deploying
 
 **Image.** CI publishes `ghcr.io/palmergw/workspace-mcp` on every push to `main` (tags `main` and
@@ -173,6 +196,12 @@ Full configuration, `store.yaml` and registry formats, the LiteLLM setup, monito
 uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests   # ~15 s
 WS_SLOW=1 ...                                                                              # + 30,000-file index test
 tests/quickstart.sh [desktop]          # the quick start as written, in Docker (desktop: mounts owned by another uid)
+```
+
+Without Python and git locally (on Windows, say), run the tests in a container:
+
+```sh
+docker run --rm -v "${PWD}:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 python:3.13-alpine sh -c "apk add -q git && pip install -q --root-user-action=ignore -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider tests"
 ```
 
 | Path | Contents |

@@ -1329,6 +1329,51 @@ def test_cli_check_passes_against_a_healthy_service(env, monkeypatch, capsys):
     server.should_exit = True
 
 
+def test_personal_instance_over_stdio(tmp_path, monkeypatch, capsys):
+    """One person's own instance: launched by their MCP client over stdio, with no port, no token and no App.
+    Writes are theirs (WS_USER, else the login name)."""
+    import sys
+    from workspace import cli
+    bare = tmp_path / "me.git"
+    sh("git", "init", "-q", "--bare", "--initial-branch=main", str(bare))
+    seed = tmp_path / "seed"
+    sh("git", "clone", "-q", str(bare), str(seed))
+    import shutil
+    shutil.copytree(Path(__file__).parents[1] / "provision" / "store-template", seed, dirs_exist_ok=True)
+    commit_all(seed, "New store"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
+    monkeypatch.setenv("WS_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("WS_USER", "pat")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
+    for k in [k for k in os.environ if k.startswith(("WS_TOKEN", "WS_GATEWAY", "WS_JWT", "WS_STORES"))]:
+        monkeypatch.delenv(k)
+    with pytest.raises(SystemExit) as done:
+        cli.main(["check", "--write", "--stdio", f"{sys.executable} -m workspace.server --stdio --store me={bare}"])
+    out = capsys.readouterr().out
+    assert done.value.code == 0, out
+    assert "all checks passed" in out and "/livez" not in out
+    assert remote_log(bare)[1].startswith("pat|workspace-check|Edit")
+
+
+def test_lock_is_portable(tmp_path, monkeypatch):
+    """No fcntl (native Windows): the lock falls back to msvcrt."""
+    import builtins, types
+    from workspace import server
+    calls = []
+    fake = types.SimpleNamespace(LK_NBLCK=2, locking=lambda fd, mode, n: calls.append(mode))
+    real_import = builtins.__import__
+
+    def imp(name, *a, **k):
+        if name == "fcntl":
+            raise ImportError(name)
+        if name == "msvcrt":
+            return fake
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", imp)
+    fh = server.single_instance(tmp_path / "d")
+    assert calls == [2]
+    fh.close()
+
+
 def test_garden_report(tmp_path):
     from workspace.cli import garden
     (tmp_path / "a.md").write_text('---\ntitle: A\nverified: "2020-01-01"\n---\n\nsee [b](b.md) and [gone](gone.md)\n')

@@ -392,6 +392,10 @@ class Store:
                                  f"follows")
         return self.path / p
 
+    def rel(self, path: str) -> str:
+        """The store-relative path git and callers use: '/'-separated on every OS."""
+        return self.safe(path).relative_to(self.path).as_posix()
+
     def files(self) -> list[str]:
         """Tracked regular .md files: no symlinks (git mode 120000) and no submodules."""
         out = []
@@ -601,7 +605,7 @@ class Store:
         protected page through the service; it works for any page. One branch per run, so every proposal in a
         task lands in one pull request. change(old text, or None if the file is absent) -> new text (None
         deletes). revision: what the caller read, on the store's branch or on the proposal branch."""
-        rel = str(self.safe(path).relative_to(self.path))
+        rel = self.rel(path)
         if self.manifest()["kind"] != "workspace":
             raise StoreError(f"store {self.name} is a mirror; change its source instead")
         if self.archived:
@@ -671,7 +675,7 @@ class Store:
     def write(self, who: Identity, path: str, text: str | None, expected: str | None, message: str,
               must_not_exist: bool = False, review: str | None = None) -> dict:
         """text=None deletes. expected: the revision the caller read (None only with must_not_exist)."""
-        rel = str(self.safe(path).relative_to(self.path))
+        rel = self.rel(path)
         self.require_write(rel)
         with self.lock:
             self.pull()
@@ -759,7 +763,7 @@ class Store:
     def edit(self, who: Identity, path: str, edits: list[dict], revision: str, review: str | None = None) -> dict:
         """Apply every replacement in order, each to the text as the previous one left it, as one commit. Each
         is {old, new, heading?, lines?}. If any fails, nothing is saved."""
-        rel = str(self.safe(path).relative_to(self.path))
+        rel = self.rel(path)
         self.require_write(rel)
         if not edits:
             raise StoreError("no edits: give old and new, or edits=[{old, new}, ...]")
@@ -781,7 +785,7 @@ class Store:
         """run: a run ID matches exactly; a bare label also matches every run ID issued from it (label~...)."""
         fmt = "%H%x1f%an%x1f%aI%x1f%s%x1f%(trailers:key=Client,valueonly,separator=%x2c)%x1f" \
               "%(trailers:key=Session,valueonly,separator=%x2c)%x1f%(trailers:key=Run,valueonly,separator=%x2c)%x1e"
-        args = ["log", f"--format={fmt}", "-n", "2000"] + (["--", str(self.safe(path).relative_to(self.path))]
+        args = ["log", f"--format={fmt}", "-n", "2000"] + (["--", self.rel(path)]
                                                           if path else [])
         out = []
         for rec in self.git(*args).split("\x1e"):
