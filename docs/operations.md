@@ -76,6 +76,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_MAX_CHARS` | 40000 | Cap on a `read` response: keep it below the client model's tool-result limit |
 | `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
 | `WS_INSTRUCTIONS_MAX_CHARS` | 12000 | Cap on the whole instruction text; stores past it are summarised |
+| `WS_RULES_DELIVERY` | `both` | Where stores' rules reach agents: `instructions`, `first-call` (in a tool result) or `both`. See [Server instructions](#server-instructions) |
 | `WS_LARGE_FILES` | 2000 | File count from which `stores` calls a store large (a placeholder; calibrate it) |
 
 ### store.yaml (in each store repo; changed by pull request)
@@ -104,8 +105,15 @@ treated as protected.
 
 On connect, every client gets one instruction text: how to use the tools, then one block per store. A `full`
 store's block holds its purpose and the verbatim `## Must` sections of its conventions and rules pages. A
-`summary` store's block is one line, and the service returns its rules with each caller's first read or write
-there (once per caller, client and store every 12 hours). Large mirrors should be `summary`.
+`summary` store's block is one line, and the service returns its rules in `store_rules` with each caller's first
+call that names the store (once per caller, client and store every 12 hours). Large mirrors should be `summary`.
+
+Not every client passes server instructions to its model. GitHub Copilot CLI includes them only for servers on
+its allowlist, unless it is started with `--allow-all-mcp-server-instructions`; it has no setting for this. Claude
+Code passes them on. So by default (`WS_RULES_DELIVERY=both`) the full stores' rules also come back in
+`store_rules` with a caller and client's first call of any tool (`stores`, `search`, `list`, `read`, a write), on
+the same 12-hour clock. `first-call` leaves the rules out of the instructions (each store gets one line) and
+relies on that; `instructions` sends them only in the instructions, as before 2.1.
 
 ### Registry (`stores/<name>.yaml`)
 

@@ -23,11 +23,15 @@ Config (environment):
   WS_GC_HOURS          hours between `git gc` of each clone (default 24)
   WS_MUST_MAX_CHARS    size cap for one page's '## Must' section copied into the instructions (default 1500)
   WS_INSTRUCTIONS_MAX_CHARS  cap for all of it; stores past the cap are summarised (default 12000)
+  WS_RULES_DELIVERY    where stores' rules reach agents: instructions, first-call or both (default both). Some
+                       clients drop server instructions (see docs/operations.md), so by default the rules also
+                       come back with each caller and client's first tool call
 
 Server instructions = BASE_INSTRUCTIONS + one block per store from its store.yaml (purpose, conventions, rules).
 A 'full' store's block carries the '## Must' sections of its conventions and rules pages; a 'summary' store gets
-one line, and its rules come back with the caller's first read or write there. Rebuilt after every sync and
-write, so a change reaches new clients within WS_SYNC_SECONDS.
+one line, and its rules come back with the caller's first call that names it. With WS_RULES_DELIVERY=both (the
+default) or first-call, the full stores' rules also come back with a caller and client's first call of any tool.
+Rebuilt after every sync and write, so a change reaches new clients within WS_SYNC_SECONDS.
 """
 from __future__ import annotations
 
@@ -87,12 +91,17 @@ def default_search(s: Store, m: dict) -> bool:
     return True if v is None else bool(v)
 
 
-def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000
-             ) -> tuple[str, dict[str, dict], dict[str, str]]:
-    """The instruction text, a per-store status for `stores`, and per store the rules text to return on first
-    use. A guidance page is served only from its '## Must' section, which is capped at max_chars; the service
-    never writes guidance pages (they are protected), so no caller can write its own rules."""
-    blocks, status, rules_text = [], {}, {}
+RULES_DELIVERY = ("instructions", "first-call", "both")
+
+
+def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, delivery: str = "both"
+             ) -> tuple[str, dict[str, dict], dict[str, str], set[str]]:
+    """The instruction text, a per-store status for `stores`, per store the rules text to return in a tool
+    result, and the stores whose rules go with a caller's first call of any tool (the full stores, unless
+    delivery is 'instructions'). A summary store's rules go with the first call that names it. A guidance page
+    is served only from its '## Must' section, which is capped at max_chars; the service never writes guidance
+    pages (they are protected), so no caller can write its own rules."""
+    blocks, status, rules_text, first_call = [], {}, {}, set()
     used = len(BASE_INSTRUCTIONS) + len(GUIDANCE_HEADER)
     for name, s in stores.items():
         try:
@@ -136,19 +145,23 @@ def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000
             mode = "summary"
             st["summarised"] = f"over the {total_max}-char instructions cap"
             log.warning("guidance %s: summarised, instructions cap %d reached", name, total_max)
-        if mode == "full":
+        if rule_lines:
+            rules_text[name] = "\n".join(rule_lines)
+            if mode == "full" and delivery != "instructions":
+                first_call.add(name)
+        if mode == "full" and delivery != "first-call":
             block = full
+        elif mode == "full":
+            block = head + ("\n  Its conventions and rules come back with your first tool call." if rule_lines else "")
         else:
-            block = head + ("\n  Its conventions and rules come back with your first read or write there."
+            block = head + ("\n  Its conventions and rules come back with your first call that names it."
                             if rule_lines else "")
-            if rule_lines:
-                rules_text[name] = "\n".join(rule_lines)
         st["instructions"] = mode
         status[name] = st
         blocks.append(block)
         used += len(block) + 1
     text = BASE_INSTRUCTIONS + ("\n\n" + GUIDANCE_HEADER + "\n" + "\n".join(blocks) if blocks else "")
-    return text, status, rules_text
+    return text, status, rules_text, first_call
 
 
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,55}(~[0-9a-f]{6})?")
@@ -170,12 +183,16 @@ class Service:
                  large_files: int = 2000, must_chars: int = 1500, index_path: str = ":memory:",
                  instructions_max: int = 12000, health_max_age: float = 300,
                  make_store: Callable[[StoreSpec], Store] | None = None,
-                 registry: Callable[[], list[StoreSpec]] | None = None):
+                 registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both"):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
+        if rules_delivery not in RULES_DELIVERY:
+            raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
+        self.rules_delivery = rules_delivery
         self.instructions, self.guidance_status, self.rules_text = BASE_INSTRUCTIONS, {}, {}
+        self.first_call_rules: set[str] = set()
         self.on_instructions = None         # set by build_mcp: pushes new text to the MCP server
         self.index = Index(index_path)
         self.make_store, self.registry = make_store, registry
@@ -296,7 +313,8 @@ class Service:
     def refresh_guidance(self):
         """Rebuild the instructions from the stores' declarations. New clients get the new text on their next
         initialize or discover; a client already connected keeps what it got."""
-        text, self.guidance_status, self.rules_text = guidance(self.stores, self.must_chars, self.instructions_max)
+        text, self.guidance_status, self.rules_text, self.first_call_rules = guidance(
+            self.stores, self.must_chars, self.instructions_max, self.rules_delivery)
         if text != self.instructions:
             self.instructions = text
             log.info("instructions rebuilt (%d chars)", len(text))
@@ -365,15 +383,22 @@ class Service:
         return "\n".join(lines) + "\n"
 
     # ---- tools ---------------------------------------------------------------------------------
-    def with_rules(self, who: Identity, s: Store, r: dict, ttl: float = 12 * 3600) -> dict:
-        """A 'summary' store's rules are not in the instructions; send them with the caller's first read or write
-        there (per person and client, again after ttl)."""
-        text = self.rules_text.get(s.name)
-        if text:
-            key, now = (who.name, who.client, s.name), time.time()
-            if now - self.touched.get(key, 0) > ttl:
+    def with_rules(self, who: Identity, names: list[str], r: dict, ttl: float = 12 * 3600) -> dict:
+        """Add `store_rules` to a tool result: the rules of each store in `names` (the stores the call names) and,
+        unless rules go only in the instructions, of every full store, each the first time this person and client
+        meets it (again after ttl). Some clients drop the server instructions, so a tool result is the one place
+        every agent is sure to see. Several calls in a row carry each store's rules once."""
+        due, now = [], time.time()
+        for name in [*names, *sorted(self.first_call_rules)]:
+            text = self.rules_text.get(name)
+            key = (who.name, who.client, name)
+            if text and name not in [d[0] for d in due] and now - self.touched.get(key, 0) > ttl:
                 self.touched[key] = now
-                r["store_rules"] = f"Rules of store {s.name} (from protected pages; they apply to this task):\n{text}"
+                due.append((name, text))
+        if due:
+            new = "\n\n".join(f"Rules of store {n} (from protected pages; they apply whenever you act on what it "
+                               f"covers):\n{t}" for n, t in due)
+            r["store_rules"] = (r["store_rules"] + "\n\n" + new) if r.get("store_rules") else new
         return r
 
     def t_stores(self, who: Identity) -> list[dict]:
@@ -420,8 +445,8 @@ class Service:
     def t_read(self, who, store, path, heading=None, lines=None):
         s = self.store(store)
         text, rev = s.read_raw(path)
-        return self.with_rules(who, s, {"store": store, "path": path,
-                                        **read_view(text, rev, heading, lines, self.max_chars)})
+        return self.with_rules(who, [s.name], {"store": store, "path": path,
+                                               **read_view(text, rev, heading, lines, self.max_chars)})
 
     def t_list(self, who, store, prefix=""):
         self.store(store)
@@ -449,20 +474,20 @@ class Service:
                         raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
                                          + (" Nothing was saved." if len(edits) > 1 else "")) from None
                 return text
-            return self.with_rules(who, s, s.propose(who, path, change, revision, f"Edit {path}"))
+            return self.with_rules(who, [s.name], s.propose(who, path, change, revision, f"Edit {path}"))
         r = s.edit(who, path, edits, revision)
         self.after_write(s)
-        return self.with_rules(who, s, r)
+        return self.with_rules(who, [s.name], r)
 
     def t_create(self, who, store, path, content, propose=False):
         s = self.store(store)
         content = content if content.endswith("\n") else content + "\n"
         if propose:
-            return self.with_rules(who, s, s.propose(who, path, lambda _: content, None, f"Create {path}",
-                                                     create=True))
+            return self.with_rules(who, [s.name], s.propose(who, path, lambda _: content, None, f"Create {path}",
+                                                            create=True))
         r = s.write(who, path, content, None, f"Create {path}", must_not_exist=True)
         self.after_write(s)
-        return self.with_rules(who, s, r)
+        return self.with_rules(who, [s.name], r)
 
     def t_delete(self, who, store, path, revision, propose=False):
         s = self.store(store)
@@ -514,7 +539,10 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     # the attribute reaches new clients without a restart. No public setter exists; a test guards this.
     svc.on_instructions = lambda text: setattr(mcp._lowlevel_server, "instructions", text)
 
-    def run_tool(ctx, tool, fn, *a, label=None, store=None, path=None, **k):
+    def run_tool(ctx, tool, fn, *a, label=None, store=None, path=None, key=None, names=None, **k):
+        """key: wrap a list result as {key: result}. Every result may carry store_rules (see with_rules): the
+        rules of `store` (or of `names`) and of every full store, the first time this caller and client meet
+        them."""
         t0, who, r, err = time.monotonic(), None, None, ""
         try:
             who = svc.identity(ctx)
@@ -523,7 +551,10 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
             r = fn(who, *a, **k)
             if who.run and isinstance(r, dict) and "commit" in r:
                 r["run"] = who.run
-            return r
+            out = {key: r} if key else r
+            if isinstance(out, dict):
+                svc.with_rules(who, [n for n in (names or [store]) if n in svc.stores], out)
+            return out
         except StoreError as e:
             err = str(e)
             raise ToolError(err) from None   # SDK 2.x shows the model only ToolError text
@@ -549,7 +580,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         """List the stores: kind (workspace = writable, mirror = read-only), whether it is writable, protected
         folders (changed only by pull request), whether it is searched by default, file count, size class, purpose,
         and its conventions and rules pages. Small stores may be cloned and grepped; search large ones here."""
-        return {"stores": run_tool(ctx, "stores", svc.t_stores)}
+        return run_tool(ctx, "stores", svc.t_stores, key="stores")
 
     @mcp.tool()
     def search(ctx: Context, query: str, stores: list[str] | None = None,
@@ -561,8 +592,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
         {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
         commit. Returns store, path, heading, line range, snippet, revision and changed date."""
-        return {"hits": run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
-                                 changed_before)}
+        return run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
+                        changed_before, key="hits", names=stores)
 
     @mcp.tool()
     def read(ctx: Context, store: str, path: str, heading: str | None = None, lines: str | None = None) -> dict:
@@ -574,7 +605,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     @mcp.tool(name="list")
     def list_files(ctx: Context, store: str, prefix: str = "") -> dict:
         """List files in a store (optionally under a path prefix): path, title, bytes, date last changed."""
-        return {"files": run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None)}
+        return run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None, key="files")
 
     @mcp.tool()
     def edit(ctx: Context, store: str, path: str, revision: str, old: str | None = None, new: str | None = None,
@@ -616,8 +647,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                 run: str | None = None, session: str | None = None, limit: int = 20) -> dict:
         """Recent commits, newest first: who, which client, when, summary, run ID, session (older clients only).
         Filter by path, author, run (an ID, or a label to see every run ID issued from it) or session."""
-        return {"commits": run_tool(ctx, "history", svc.t_history, store, path, author, session, limit, run,
-                                    store=store, path=path)}
+        return run_tool(ctx, "history", svc.t_history, store, path, author, session, limit, run, store=store,
+                        path=path, key="commits")
 
     @mcp.tool()
     def revert(ctx: Context, store: str, commits: list[str] | None = None, run: str | None = None,
@@ -740,12 +771,16 @@ def from_env() -> tuple[Service, list[str]]:
     hosts = [h.strip() for h in os.environ.get("WS_ALLOWED_HOSTS", "").split(",") if h.strip()]
     hosts += ["localhost:*", "127.0.0.1:*"]
     period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
+    delivery = os.environ.get("WS_RULES_DELIVERY", "both").strip().lower()
+    if delivery not in RULES_DELIVERY:
+        raise SystemExit(f"WS_RULES_DELIVERY must be one of {', '.join(RULES_DELIVERY)}, not {delivery!r}")
     svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "40000")),
                   int(os.environ.get("WS_LARGE_FILES", "2000")), int(os.environ.get("WS_MUST_MAX_CHARS", "1500")),
                   index_path=str(data / "index" / "index.sqlite"),
                   instructions_max=int(os.environ.get("WS_INSTRUCTIONS_MAX_CHARS", "12000")),
                   health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
-                  make_store=make_store, registry=registry)
+                  make_store=make_store, registry=registry,
+                  rules_delivery=delivery)
     return svc, hosts
 
 

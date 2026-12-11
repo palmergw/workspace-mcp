@@ -1017,6 +1017,61 @@ def test_mcp_over_http(env, mode, caplog):
     server.should_exit = True
 
 
+def call_tools(url, client, calls, token="tok-agent"):
+    """Call tools as one 2025-era client session named `client`; returns each result's parsed JSON."""
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.types import Implementation
+
+    async def go():
+        http = httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=30)
+        async with Client(streamable_http_client(url, http_client=http), mode="legacy",
+                          client_info=Implementation(name=client, version="1")) as c:
+            out = []
+            for tool, args in calls:
+                r = await c.call_tool(tool, args)
+                assert not r.is_error, r.content
+                out.append(json.loads(r.content[0].text))
+            return out
+    return asyncio.run(go())
+
+
+def test_rules_come_with_the_first_call_of_any_tool(env):
+    """Some clients drop server instructions (Copilot CLI keeps them only for allowlisted servers), so a full
+    store's rules also come back with a caller and client's first call, whichever tool it is."""
+    svc = env["svc"]
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    assert "Delete the backup you made" in svc.instructions                     # both: still in the instructions
+    server, base = serve(svc)
+    url = base + "/mcp"
+    first, second = call_tools(url, "copilot-cli", [("search", {"query": "mosquitto"}), ("search", {"query": "x1"})])
+    assert "Delete the backup you made" in first["store_rules"] and first["hits"]
+    assert "store_rules" not in second
+    for tool, args in [("stores", {}), ("list", {"store": "ws"}), ("read", {"store": "ws", "path": "notes/mqtt.md"})]:
+        env["svc"].touched.clear()
+        assert "Pages open with" in call_tools(url, "copilot-cli", [(tool, args)])[0]["store_rules"], tool
+    assert "store_rules" not in call_tools(url, "copilot-cli", [("stores", {})])[0]
+    assert "store_rules" in call_tools(url, "another-client", [("stores", {})])[0]
+    server.should_exit = True
+
+
+@pytest.mark.parametrize("delivery", ["instructions", "first-call"])
+def test_rules_delivery_setting(env, delivery):
+    svc = env["svc"]
+    svc.rules_delivery = delivery
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS})
+    in_instructions = "Delete the backup you made" in svc.instructions
+    from_a_call = "store_rules" in svc.with_rules(AGENT, [], {})
+    assert (in_instructions, from_a_call) == ((True, False) if delivery == "instructions" else (False, True))
+    if delivery == "first-call":
+        assert "- ws (workspace): Platform systems and services\n  Its conventions and rules come back with your " \
+               "first tool call." in svc.instructions
+    with pytest.raises(ValueError):
+        Service({}, {}, rules_delivery="sometimes")
+
+
 def test_health_status_and_metrics(env):
     svc, ws = env["svc"], env["ws"]
     server, base = serve(svc)

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Rules reach every client.** The full stores' rules also come back in `store_rules` with a caller and
+  client's first call of any tool, since some clients (Copilot CLI) drop server instructions. A summary store's rules
+  come with the first call of any tool that names it. `WS_RULES_DELIVERY=instructions|first-call|both` (default
+  both).
+
 ## 2.0.0 (2026-12-10)
 
 Ready for an organisation behind an MCP gateway.
