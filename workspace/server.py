@@ -75,7 +75,10 @@ protected folders, size class, purpose, and where its conventions and rules live
   nothing until they merge it. Give the user the link it returns.
 - Run: on your first write in a task pass a short `run` label (e.g. 'kuma-monitors'); the result returns the
   run ID (label~abc123). Pass that exact ID as `run` on every later write in the task.
-- Undo your own work: `revert` with `commits` (the ones your writes returned) or `run`. `history` finds others'."""
+- Undo your own work: `revert` with `commits` (the ones your writes returned) or `run`. `history` finds others'.
+- Ask a person to look: changes apply at once and are undone with revert, not reviewed first. When one needs a
+  person's eyes, pass review='<one line: what to check>' on create or edit; it is listed by `reviews` with a
+  link to the run's changes until someone marks it done. Give the user that link."""
 
 GUIDANCE_HEADER = """Stores, and what each asks of you. A store's page conventions apply when you write pages there. Its
 operating rules apply whenever you act on the systems or topics it covers (its purpose), whether or not you write
@@ -566,7 +569,7 @@ class Service:
         return self.index.listing(store, prefix)
 
     def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
-               propose=False, url=None):
+               propose=False, url=None, review=None):
         if url:
             if edits:
                 raise StoreError("url= sets one scope; with edits=[...], give store and path and a heading or lines "
@@ -593,17 +596,21 @@ class Service:
                                          + (" Nothing was saved." if len(edits) > 1 else "")) from None
                 return text
             return self.with_rules(who, [s.name], s.propose(who, path, change, revision, f"Edit {path}"))
-        r = {"store": s.name, **s.edit(who, path, edits, revision)}
+        if propose and review:
+            raise StoreError("a proposal is reviewed in its pull request; drop review=")
+        r = {"store": s.name, **s.edit(who, path, edits, revision, review)}
         self.after_write(s)
         return self.with_rules(who, [s.name], r)
 
-    def t_create(self, who, store, path, content, propose=False):
+    def t_create(self, who, store, path, content, propose=False, review=None):
         s = self.store(store)
         content = content if content.endswith("\n") else content + "\n"
+        if propose and review:
+            raise StoreError("a proposal is reviewed in its pull request; drop review=")
         if propose:
             return self.with_rules(who, [s.name], s.propose(who, path, lambda _: content, None, f"Create {path}",
                                                             create=True))
-        r = s.write(who, path, content, None, f"Create {path}", must_not_exist=True)
+        r = s.write(who, path, content, None, f"Create {path}", must_not_exist=True, review=review)
         self.after_write(s)
         return self.with_rules(who, [s.name], r)
 
@@ -614,6 +621,14 @@ class Service:
         r = s.write(who, path, None, revision, f"Delete {path}")
         self.after_write(s)
         return r
+
+    def t_reviews(self, who, store, done=None):
+        s = self.store(store)
+        if done:
+            r = s.review_done(who, done)
+            self.after_write(s)
+            return r
+        return {"store": s.name, "requests": s.reviews(), "proposals": s.proposals()}
 
     def t_history(self, who, store, path=None, author=None, session=None, limit=20, run=None):
         return self.store(store).history(path, author, session, max(1, min(limit, 200)), run)
@@ -736,7 +751,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
              heading: str | None = None, lines: str | None = None, edits: list[Replacement] | None = None,
              run: str | None = None, old_string: str | None = None, new_string: str | None = None,
              old_text: str | None = None, new_text: str | None = None, propose: bool = False,
-             url: str | None = None, ref: str | None = None) -> dict:
+             url: str | None = None, ref: str | None = None, review: str | None = None) -> dict:
         """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
         give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
         read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
@@ -746,18 +761,20 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's
         owners (the only way to change a protected page) and return its link. url= (or ref=): a link a person
-        pasted, instead of store and path; its #heading or #L40-L80 narrows the match."""
+        pasted, instead of store and path; its #heading or #L40-L80 narrows the match. review='<what to check>':
+        ask a person to look at this run's changes (listed by `reviews`, with a link)."""
         return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
                         _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
-                        label=run, store=store, path=path)
+                        review, label=run, store=store, path=path)
 
     @mcp.tool()
     def create(ctx: Context, store: str, path: str, content: str, run: str | None = None,
-               propose: bool = False) -> dict:
+               propose: bool = False, review: str | None = None) -> dict:
         """Create a new .md file (refused if it exists). Start with frontmatter (title, type, status, verified)
         and a '## Status' section if it tracks something that changes. `run`: your task's run ID (or a label on
-        your first write). propose=true: open a pull request instead (needed under a protected folder)."""
-        return run_tool(ctx, "create", svc.t_create, store, path, content, propose, label=run, store=store,
+        your first write). propose=true: open a pull request instead (needed under a protected folder).
+        review='<what to check>': ask a person to look at this run's changes (listed by `reviews`)."""
+        return run_tool(ctx, "create", svc.t_create, store, path, content, propose, review, label=run, store=store,
                         path=path)
 
     @mcp.tool()
@@ -767,6 +784,13 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         propose=true: open a pull request instead."""
         return run_tool(ctx, "delete", svc.t_delete, store, path, revision, propose, label=run, store=store,
                         path=path)
+
+    @mcp.tool()
+    def reviews(ctx: Context, store: str, done: str | None = None) -> dict:
+        """What people are asked to look at in a store: open review requests (writes made with review=), each
+        with who asked, what to check, the pages and a link to the changes; and open proposals (propose/*
+        branches) with their pull request links. done='<key>': mark that request reviewed (recorded as you)."""
+        return run_tool(ctx, "reviews", svc.t_reviews, store, done, store=store)
 
     @mcp.tool()
     def history(ctx: Context, store: str, path: str | None = None, author: str | None = None,

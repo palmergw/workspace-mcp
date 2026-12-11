@@ -5,8 +5,9 @@
   python -m workspace.cli revert  --store S (--run ID | --commits C [C ...]) [--yes]
   python -m workspace.cli garden  CLONE [--budget-kb 20] [--stale-days 120] [--json]
   python -m workspace.cli check   [--store S] [--write [--folder _checks]]     after a deploy: exit 0 if all pass
+  python -m workspace.cli reviews --store S [--done KEY]                     what agents asked people to look at
 
-runs/history/revert talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
+runs/history/revert/reviews talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
 WS_TOKEN (your gateway credential, or a direct token at home). revert lists what it will undo and asks first.
 check tests a running service as you: health, auth, tools, a read and a search; with --write it also creates,
 edits and reverts a page under --folder (two commits, no file left).
@@ -84,6 +85,30 @@ def cmd_revert(a):
         sys.exit("not reverted")
     r = call("revert", {"store": a.store, **({"run": a.run} if a.run else {"commits": a.commits})})
     print(f"reverted as {r['commit']}")
+
+
+def cmd_reviews(a):
+    if a.done:
+        r = call("reviews", {"store": a.store, "done": a.done})
+        print(f"marked {r['key']} reviewed ({r['commit']})")
+        return
+    r = call("reviews", {"store": a.store})
+    for q in r["requests"]:
+        print(f"{q['key']}  {q['who']}  {(q['requested'] or '')[:16]}")
+        for n in q["notes"]:
+            print(f"    check: {n}")
+        if q.get("compare"):
+            print(f"    changes: {q['compare']}")
+        for pg in q["pages"]:
+            print(f"    page: {pg.get('url_latest') or pg['path']}")
+    for pr in r["proposals"]:
+        print(f"{pr['branch']}  {pr['who']}  {pr['updated'][:16]}  proposal" +
+              (f"\n    {pr['pull_request']}" if pr.get("pull_request") else ""))
+    if not (r["requests"] or r["proposals"]):
+        print("nothing to review")
+    else:
+        print(f"\n{len(r['requests'])} request(s), {len(r['proposals'])} proposal(s). "
+              f"Mark one done: reviews --store {a.store} --done KEY")
 
 
 def cmd_check(a):
@@ -224,6 +249,8 @@ def main(argv=None):
     p = sub.add_parser("garden"); p.add_argument("clone"); p.add_argument("--budget-kb", type=float, default=20)
     p.add_argument("--stale-days", type=int, default=120); p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_garden)
+    p = sub.add_parser("reviews"); p.add_argument("--store", required=True); p.add_argument("--done")
+    p.set_defaults(fn=cmd_reviews)
     p = sub.add_parser("check"); p.add_argument("--store"); p.add_argument("--write", action="store_true")
     p.add_argument("--folder", default="_checks"); p.set_defaults(fn=cmd_check)
     a = ap.parse_args(argv)

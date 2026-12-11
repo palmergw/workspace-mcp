@@ -1137,7 +1137,8 @@ def test_mcp_over_http(env, mode, caplog):
         async with Client(streamable_http_client(url, http_client=http), mode=mode,
                           client_info=Implementation(name=f"probe-{mode}", version="1")) as s:
             names = {t.name for t in (await s.list_tools()).tools}
-            assert names == {"stores", "search", "read", "list", "edit", "create", "delete", "history", "revert"}
+            assert names == {"stores", "search", "read", "list", "edit", "create", "delete", "history", "revert",
+                             "reviews"}
             got = await s.call_tool("read", {"store": "ws", "path": "notes/mqtt.md", "heading": "Status"})
             rv = json.loads(got.content[0].text)["revision"]
             e = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old_string": "listens on 1883",
@@ -1247,6 +1248,45 @@ def test_health_status_and_metrics(env):
     assert "ws: last push failed, other (denied)" in httpx.get(f"{base}/healthz").text
     m = httpx.get(f"{base}/metrics").text
     assert "workspace_up 0" in m and 'workspace_store_push_failing{store="ws"} 1' in m
+    server.should_exit = True
+
+
+def test_review_requests_list_until_a_person_marks_them_done(env, monkeypatch, capsys):
+    """Changes apply at once ("undo, not review"); an agent can still ask a person to look at one."""
+    from workspace import cli
+    svc, ws = env["svc"], env["ws"]
+    ws.web_base = "https://git.example/org/kb"
+    a = Identity("agent-test", "claude-code", run="mqtt-port~abc123")
+    e = svc.t_edit(a, "ws", "notes/mqtt.md", "listens on 1883", "listens on 8883", rev(ws, "notes/mqtt.md"),
+                   review="Is 8883 right? The broker moved to TLS")
+    assert e["review"]["key"] == "mqtt-port~abc123" and "/compare/" in e["review"]["compare"]
+    svc.t_create(a, "ws", "notes/tls.md", "# TLS\n")                           # same run, no new request
+    svc.t_create(OWNER, "ws", "notes/unrelated.md", "# U\n")                    # not part of any request
+    lone = svc.t_create(SOMEONE, "ws", "notes/lone.md", "# Lone\n", review="new page; right folder?")
+    assert lone["review"]["key"] == lone["commit"]                              # no run: the commit is the key
+    with pytest.raises(StoreError, match="one line"):
+        svc.t_create(SOMEONE, "ws", "notes/long.md", "# L\n", review="x" * 300)
+    svc.t_create(AGENT, "ws", "handbook/new-rule.md", "# New rule\n", propose=True)  # an open proposal
+    r = svc.t_reviews(OWNER, "ws")
+    req = {q["key"]: q for q in r["requests"]}
+    q = req["mqtt-port~abc123"]
+    assert q["who"] == "agent-test" and q["notes"] == ["Is 8883 right? The broker moved to TLS"]
+    assert [p["path"] for p in q["pages"]] == ["notes/mqtt.md", "notes/tls.md"] and len(q["commits"]) == 2
+    assert q["pages"][0]["url_latest"] == "https://git.example/org/kb/blob/main/notes/mqtt.md"
+    assert [p["branch"] for p in r["proposals"]] == ["propose/agent-test-" + r["proposals"][0]["branch"][-6:]]
+    server, base = serve(svc)
+    monkeypatch.setenv("WS_URL", base + "/mcp")
+    monkeypatch.setenv("WS_TOKEN", "tok-owner")
+    cli.main(["reviews", "--store", "ws"])
+    out = capsys.readouterr().out
+    assert "check: Is 8883 right?" in out and "2 request(s), 1 proposal(s)" in out
+    cli.main(["reviews", "--store", "ws", "--done", "mqtt-port~abc123"])
+    assert "marked mqtt-port~abc123 reviewed" in capsys.readouterr().out
+    assert [q["key"] for q in svc.t_reviews(OWNER, "ws")["requests"]] == [lone["commit"]]
+    assert remote_log(env["bare"], "%an|%s|%(trailers:key=Reviewed,valueonly)")[0] == \
+        "owner|Review done: mqtt-port~abc123|mqtt-port~abc123"
+    with pytest.raises(StoreError, match="no open review request"):
+        svc.t_reviews(OWNER, "ws", done="mqtt-port~abc123")
     server.should_exit = True
 
 

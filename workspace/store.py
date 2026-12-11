@@ -419,8 +419,17 @@ class Store:
         return {"GIT_AUTHOR_NAME": who.name, "GIT_AUTHOR_EMAIL": who.email,
                 "GIT_COMMITTER_NAME": "workspace-mcp", "GIT_COMMITTER_EMAIL": "workspace-mcp@workspace.invalid"}
 
-    def _commit(self, who: Identity, message: str) -> str:
-        self.git("commit", "-q", "--no-verify", "-m", message + self._trailers(who), env=self._author_env(who))
+    @staticmethod
+    def review_note(note: str | None) -> str:
+        """A review request is one line: it becomes a Review-Requested: trailer."""
+        note = re.sub(r"\s+", " ", note or "").strip()
+        if len(note) > 200:
+            raise StoreError("review must be one line saying what to check (up to 200 characters)")
+        return note
+
+    def _commit(self, who: Identity, message: str, trailers: str = "", allow_empty: bool = False) -> str:
+        self.git("commit", "-q", "--no-verify", *(["--allow-empty"] if allow_empty else []), "-m",
+                 message + self._trailers(who) + trailers, env=self._author_env(who))
         commit = self.head()
         if self.remote:
             r = subprocess.run(["git", "-C", str(self.path), "push", "-q", "origin", f"HEAD:{self.branch}"],
@@ -477,7 +486,7 @@ class Store:
         return False
 
     def _write_locked(self, who: Identity, rel: str, text: str | None, expected: str | None, message: str,
-                      must_not_exist: bool = False) -> dict:
+                      must_not_exist: bool = False, review: str | None = None) -> dict:
         """Under the lock, after a pull. text=None deletes."""
         f = self.safe(rel)
         exists, old = f.is_file(), ""
@@ -499,9 +508,15 @@ class Store:
             self.git("add", "--", rel)
         if not self.git("status", "--porcelain", "--", rel).strip():
             raise StoreError("no change: the new content equals the current content")
-        commit = self._commit(who, message)
+        note = self.review_note(review)
+        commit = self._commit(who, message, f"\nReview-Requested: {note}" if note else "")
         out = {"path": rel, "revision": None if text is None else blob_hash(text.encode()), "commit": commit[:12],
                **(self.links(rel, commit) if text is not None else self.commit_url(commit))}
+        if note:
+            req = next((r for r in self.reviews() if commit[:12] in r["commits"]), {})
+            out["review"] = {"requested": note, "key": req.get("key"), **({"compare": req["compare"]}
+                                                                          if req.get("compare") else {}),
+                             "note": "Listed by `reviews` until a person marks it done. Give the user the link."}
         if text is not None:
             size, budget = len(text.encode()), self.budget_bytes()
             if size > budget:
@@ -654,15 +669,94 @@ class Store:
         return out
 
     def write(self, who: Identity, path: str, text: str | None, expected: str | None, message: str,
-              must_not_exist: bool = False) -> dict:
+              must_not_exist: bool = False, review: str | None = None) -> dict:
         """text=None deletes. expected: the revision the caller read (None only with must_not_exist)."""
         rel = str(self.safe(path).relative_to(self.path))
         self.require_write(rel)
         with self.lock:
             self.pull()
-            return self._write_locked(who, rel, text, expected, message, must_not_exist)
+            return self._write_locked(who, rel, text, expected, message, must_not_exist, review)
 
-    def edit(self, who: Identity, path: str, edits: list[dict], revision: str) -> dict:
+    # ---- review requests ---------------------------------------------------------------------
+    def reviews(self, depth: int = 1000) -> list[dict]:
+        """Open review requests, newest first. A write with review="..." records a Review-Requested: trailer; the
+        request covers the whole run (or that one commit, without a run) and stays open until a commit with
+        Reviewed: <key> (cli reviews --done) closes it."""
+        fmt = ("%H%x1f%P%x1f%an%x1f%aI%x1f%(trailers:key=Run,valueonly,separator=%x2c)%x1f"
+               "%(trailers:key=Review-Requested,valueonly,separator=%x1d)%x1f"
+               "%(trailers:key=Reviewed,valueonly,separator=%x1d)%x1e")
+        done, groups, order = set(), {}, []
+        for rec in self.git("log", f"--format={fmt}", "-n", str(depth)).split("\x1e"):
+            parts = rec.strip("\n").split("\x1f")
+            if len(parts) < 7:
+                continue
+            c, parents, an, at, run, asked, closed = (x.strip() for x in parts[:7])
+            done.update(k.strip() for k in closed.split("\x1d") if k.strip())
+            key = run or c[:12]
+            g = groups.get(key)
+            if g is None:
+                if not run and not asked:
+                    continue
+                g = groups[key] = {"key": key, "run": run or None, "who": an, "commits": [], "notes": [],
+                                   "requested": None, "last": c, "first": c, "base": parents.split(" ")[0]}
+                order.append(key)
+            g["commits"].append(c[:12])
+            g["first"], g["base"] = c, parents.split(" ")[0]
+            for n in (x.strip() for x in asked.split("\x1d") if x.strip()):
+                g["notes"].insert(0, n)
+                g["requested"] = at
+        web, out = self.web_url(), []
+        for key in order:
+            g = groups[key]
+            if not g["notes"] or key in done:
+                continue
+            files = sorted({f for f in self.git("show", "--name-only", "--format=", *g["commits"]).split("\n")
+                            if f.endswith(".md")})
+            pages = [{"path": f, **({"url_latest": self.links(f, g["last"])["url_latest"]} if web else {})}
+                     for f in files if (self.path / f).is_file()]
+            r = {"key": key, "run": g["run"], "who": g["who"], "requested": g["requested"], "notes": g["notes"],
+                 "commits": g["commits"], "pages": pages}
+            if web and g["base"]:
+                r["compare"] = f"{web}/compare/{g['base'][:12]}...{g['last'][:12]}"
+            out.append(r)
+        return out
+
+    def review_done(self, who: Identity, key: str) -> dict:
+        """Close a review request: an empty commit with a Reviewed: trailer records who and when."""
+        self.require_write()
+        with self.lock:
+            self.pull()
+            if key not in {r["key"] for r in self.reviews()}:
+                raise StoreError(f"no open review request {key!r}; `reviews` lists them by key (the run ID, or the "
+                                 f"commit without one)")
+            commit = self._commit(replace(who, run=""), f"Review done: {key}", f"\nReviewed: {key}",
+                                  allow_empty=True)
+        return {"key": key, "commit": commit[:12], "reviewed_by": who.name}
+
+    def proposals(self) -> list[dict]:
+        """Open proposal branches (propose/*) not yet merged, with the link that shows or opens their pull
+        request."""
+        if self.remote:
+            self.git("fetch", "-q", "--prune", "origin", "+refs/heads/propose/*:refs/remotes/origin/propose/*",
+                     remote=True, check=False)
+            pattern, strip = "refs/remotes/origin/propose/", "refs/remotes/origin/"
+        else:
+            pattern, strip = "refs/heads/propose/", "refs/heads/"
+        web, out = self.web_url(), []
+        for line in self.git("for-each-ref", "--format=%(refname)%09%(objectname)%09%(authorname)%09"
+                             "%(authordate:iso-strict)", pattern).split("\n"):
+            if not line.strip():
+                continue
+            ref, sha, an, at = line.split("\t")
+            if not subprocess.run(["git", "-C", str(self.path), "merge-base", "--is-ancestor", sha, "HEAD"],
+                                  capture_output=True).returncode:
+                continue                                  # merged (fast-forward or merge commit)
+            branch = ref[len(strip):]
+            out.append({"branch": branch, "who": an, "updated": at,
+                        **({"pull_request": f"{web}/compare/{self.branch}...{branch}?expand=1"} if web else {})})
+        return out
+
+    def edit(self, who: Identity, path: str, edits: list[dict], revision: str, review: str | None = None) -> dict:
         """Apply every replacement in order, each to the text as the previous one left it, as one commit. Each
         is {old, new, heading?, lines?}. If any fails, nothing is saved."""
         rel = str(self.safe(path).relative_to(self.path))
@@ -680,7 +774,7 @@ class Store:
                 except StoreError as err:
                     raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
                                      + (" Nothing was saved." if len(edits) > 1 else "")) from None
-            return self._write_locked(who, rel, text, current, f"Edit {rel}")
+            return self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
 
     def history(self, path: str | None = None, author: str | None = None, session: str | None = None,
                 limit: int = 20, run: str | None = None, exact_run: bool = False) -> list[dict]:

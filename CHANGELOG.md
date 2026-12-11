@@ -25,6 +25,10 @@
 - **Pasted links:** `read` and `edit` take `url=` (or `ref=`) instead of store and path: a web link to a page in a
   served store, with `#L40-L80` or `#heading`, or `store:path#Heading`. A link to an older revision comes with a
   note to check the text.
+- **Review requests.** `create` and `edit` take `review="<what to check>"`, recorded as a `Review-Requested:`
+  trailer; the result links to the run's changes. The `reviews` tool and `cli reviews --store S` list open requests
+  (who, notes, compare link, pages) and unmerged `propose/*` branches; `--done KEY` closes one with an empty
+  `Reviewed:` commit that records who.
 
 ## 2.0.0 (2026-12-10)
 

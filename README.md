@@ -38,6 +38,7 @@ volume is only a cache that git can rebuild.
 | `create`, `delete` | Adds or removes a page |
 | `history` | Recent commits by page, author or run |
 | `revert` | Undoes commits or a whole run as one new commit |
+| `reviews` | What agents asked people to look at, and open proposals; `done=` marks a request reviewed |
 
 - **Runs:** an agent passes a short `run` label on its first write and gets back a run ID (`label~abc123`). It
   passes that ID on its later writes, so `revert run=<ID>` undoes the whole task.
@@ -49,6 +50,9 @@ volume is only a cache that git can rebuild.
   share a branch, so they land in one pull request.
 - **Refused for everyone:** writes that look like secrets (keys, tokens, passwords), and writes to mirrors and
   archived stores.
+- **Review requests:** changes apply at once and are undone, not reviewed first. When one needs a person's
+  eyes, the agent passes `review="<what to check>"` on `create` or `edit`. The request covers the agent's run and
+  gets a link to its changes; `reviews` lists it until someone marks it done.
 - **Links for people:** `read`, search hits and writes return `url`, a permalink to the page at that revision (at
   the section's heading, or with the lines marked), and `url_latest` on the branch; `history` and `revert` link
   each commit. The agent pastes the link and the person reads the rendered page there. The other way round,
@@ -60,6 +64,9 @@ volume is only a cache that git can rebuild.
   section or lines they mean. To ask for a change, paste a link to the spot (or `store:path#Heading`) and say
   what to change. Proposals arrive as pull requests,
   with CODEOWNERS naming the reviewers.
+- **See what agents want you to look at:** `python -m workspace.cli reviews --store S` lists open review
+  requests (who, what to check, a link to the changes, the pages) and open proposals.
+  `reviews --store S --done KEY` closes one, recorded as you.
 - **Undo without an MCP client:** `python -m workspace.cli runs --store S` lists recent runs, and
   `python -m workspace.cli revert --store S --run ID` undoes one.
 - **Garden:** `python -m workspace.cli garden <clone>` lists pages over the size budget, stale `verified` dates,
