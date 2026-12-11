@@ -412,6 +412,40 @@ def test_secrets_are_refused_on_write(env):
     assert find_secrets("ghp_" + "a" * 36) == ["GitHub token"]
 
 
+@pytest.mark.parametrize("line", [
+    "Server=sql01;Database=x;User Id=svc;Password=" + "Hunter2Hunter2!;",                       # ADO.NET
+    "Data Source=tcp:sql01,1433;Initial Catalog=x;User ID=svc;Password=" + "'pa ss word';",
+    "Driver={ODBC Driver 18 for SQL Server};Server=sql01;Uid=svc;Pwd=" + "{s3cr;et};",          # ODBC
+    "conn = \"host=db01 port=5432 dbname=app user=svc password=" + "Hunter2pw\"",            # libpq keyword DSN
+])
+def test_connection_string_passwords_are_secrets(line):
+    assert find_secrets(line) == ["connection string password"]
+
+
+@pytest.mark.parametrize("line", [
+    "Server=sql01;Database=x;User Id=svc;Password=<from vault>;",
+    "Server=sql01;Uid=svc;Pwd=${DB_PWD};",
+    "Server=sql01;Uid=svc;Pwd=DB_PASSWORD;",
+    "host=db01 user=svc password=%PGPASSWORD%",
+    "Server=sql01;Uid=svc;Pwd=****;",
+    "Server=sql01;Uid=svc;Pwd=abc;",                                         # too short to be a real one
+    "The password is rotated monthly; the server is sql01.",
+    "Password=Hunter2Hunter2! but no server on this line",
+])
+def test_connection_string_placeholders_and_prose_are_not(line):
+    assert find_secrets(line) == []
+
+
+def test_store_secret_patterns(env):
+    svc, ws = env["svc"], env["ws"]
+    push_owner_change(env, {"store.yaml": WS_YAML + "secret_scan:\n  patterns: ['\\bACME-[0-9]{8}\\b', '(']\n"})
+    with pytest.raises(StoreError, match=r"store pattern 1"):
+        svc.t_create(AGENT, "ws", "notes/acme.md", "# Acme\n\nlicence ACME-12345678\n")
+    with pytest.raises(StoreError, match=r"AWS access key"):                     # the built-in scan still runs
+        svc.t_create(AGENT, "ws", "notes/aws.md", "# AWS\n\n" + "AKIA" + "ABCDEFGHIJKLMNOP\n")
+    svc.t_create(AGENT, "ws", "notes/fine.md", "# Fine\n\nlicence ACME-1234\n")   # the bad pattern is skipped
+
+
 def test_size_budget_warning(env):
     svc, ws = env["svc"], env["ws"]
     push_owner_change(env, {"store.yaml": WS_YAML + "page_budget_kb: 1\n"})

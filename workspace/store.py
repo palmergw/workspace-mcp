@@ -141,21 +141,44 @@ ASSIGNED = re.compile(r"(?i)\b(?:password|passwd|pwd|secret|token|api[_\-]?key|a
                       r"\b\s*[:=]\s*[\"'`]?([^\s\"'`]{20,})")
 
 
+# Connection strings (ADO.NET, ODBC, libpq keyword DSNs) carry short passwords that the generic rule above misses.
+CONN_SERVER = re.compile(r"(?i)(?:^|[\s;\"'`(])(?:server|data source|host|hostaddr|address|addr)\s*=")
+CONN_PASSWORD = re.compile(r"(?i)(?:^|[\s;\"'`(])(?:password|pwd)\s*=\s*(?:\{([^}]*)\}|\"([^\"]*)\"|'([^']*)'|([^;\s\"'`)]*))")
+
+
+def _placeholder(v: str) -> bool:
+    """<from vault>, ${VAR}, $(VAR), %VAR%, {{var}}, xxxx, ****, ..., or an ENV_VAR-style name."""
+    return bool(re.search(r"[<>$%]|\{\{|x{4,}|\*{3,}|\.\.\.", v, re.I) or re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", v))
+
+
+def _connection_password(line: str) -> bool:
+    if not CONN_SERVER.search(line):
+        return False
+    for m in CONN_PASSWORD.finditer(line):
+        v = next((g for g in m.groups() if g is not None), "")
+        if len(v) >= 6 and not _placeholder(v):
+            return True
+    return False
+
+
 def _entropy(s: str) -> float:
     n = len(s)
     return -sum(c / n * math.log2(c / n) for c in Counter(s).values())
 
 
-def find_secrets(new: str, old: str = "") -> list[str]:
+def find_secrets(new: str, old: str = "", extra: list[tuple[str, re.Pattern]] | None = None) -> list[str]:
     """Kinds of secret found in lines of `new` that are not in `old`, so a line already on the page never blocks
-    an unrelated edit. Placeholder values (<token>, xxxx, ${VAR}, paths) are not secrets."""
+    an unrelated edit. Placeholder values (<token>, xxxx, ${VAR}, paths) are not secrets. extra: a store's own
+    (kind, pattern) pairs, from store.yaml secret_scan.patterns."""
     seen, kinds = set(old.split("\n")), []
     for line in new.split("\n"):
         if line in seen:
             continue
-        for kind, rx in SECRET_PATTERNS:
+        for kind, rx in [*SECRET_PATTERNS, *(extra or [])]:
             if rx.search(line) and kind not in kinds:
                 kinds.append(kind)
+        if "connection string password" not in kinds and _connection_password(line):
+            kinds.append("connection string password")
         for m in ASSIGNED.finditer(line):
             v = m.group(1)
             if (re.search(r"\d", v) and re.search(r"[A-Za-z]", v) and _entropy(v) >= 3.5
@@ -428,9 +451,23 @@ class Store:
                                   f"history or logs to {rel[:-3]}-log.md, or split the page")
         return out
 
+    def secret_patterns(self, m: dict | None = None) -> list[tuple[str, re.Pattern]]:
+        """store.yaml `secret_scan: {patterns: [regex, ...]}`: the store's own extra patterns. A pattern that
+        doesn't compile is logged and skipped; the built-in scan still runs."""
+        cfg = (m or self.manifest()).get("secret_scan")
+        out = []
+        for i, rx in enumerate(cfg.get("patterns") or [] if isinstance(cfg, dict) else []):
+            try:
+                out.append((f"store pattern {i + 1}", re.compile(str(rx))))
+            except re.error as e:
+                log.error("store %s: secret_scan pattern %d does not compile: %s", self.name, i + 1, e)
+        return out
+
     def _scan(self, text: str | None, old: str):
-        if text is not None and self.manifest().get("secret_scan", True) is not False:
-            kinds = find_secrets(text, old)
+        m = self.manifest()
+        cfg = m.get("secret_scan", True)
+        if text is not None and cfg is not False and not (isinstance(cfg, dict) and cfg.get("enabled") is False):
+            kinds = find_secrets(text, old, self.secret_patterns(m))
             if kinds:
                 raise StoreError(f"refused: the new text looks like it holds a secret ({', '.join(kinds)}). Never "
                                  f"write secret values; name where the secret lives instead (e.g. its vault path).")

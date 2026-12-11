@@ -18,7 +18,8 @@ permissions nor paths inside a repo decide who sees what.
   - direct changes to protected pages: `store.yaml`, the folders it lists under `protected` (default
     `handbook/`), and the conventions and rules pages it names. These change by pull request: an owner's, or an
     agent's `propose=true`;
-  - writes that look like secrets;
+  - writes that look like secrets (private keys, cloud and SaaS tokens, JWTs, URLs with a password, long
+    high-entropy values assigned to a password or key, and connection-string passwords next to a server or host);
   - symlinked paths.
 - **Identity is for attribution.** It becomes the commit author and the `Client:`, `Via:` and `Run:` trailers:
 
@@ -91,7 +92,8 @@ rules: handbook/operating-rules.md       # same
 protected: [handbook/]           # folders (end in /) and pages that change only by pull request
 page_budget_kb: 20               # writes past it return a warning
 instructions: full               # full | summary (default: full if searched by default)
-secret_scan: true
+secret_scan:                     # false turns the scan off; true (the default) runs the built-in rules
+  patterns: ['\bACME-[0-9]{8}\b']   # the store's own extra regexes, on top of the built-in ones
 search:
   default: true                  # searched when the caller names no stores
   exclude: ['bench/*']           # never indexed (still readable)

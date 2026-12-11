@@ -9,6 +9,9 @@
 - **Reads fit every client.** `WS_MAX_CHARS` now counts the bytes of the whole result as the client receives it
   (JSON escapes, non-ASCII and any rules included) and defaults to 18000, below Copilot CLI's 20,480-byte inline
   limit (was 40000 characters of text). `WS_MAX_CHARS_CLIENT` sets a cap per client.
+- **Secret scan:** connection-string passwords (ADO.NET, ODBC, libpq keyword DSNs) of 6+ characters are refused
+  when the line also names a server or host; placeholders such as `<from vault>` and `${DB_PWD}` are not. A store
+  can add its own patterns: `secret_scan: {patterns: [...]}`.
 
 ## 2.0.0 (2026-12-10)
 
