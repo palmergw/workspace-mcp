@@ -18,6 +18,10 @@
 - **Quick start works on Docker Desktop.** The image ships a system git config that trusts repos under `/kb` and
   `/data` (bind mounts look owned by root there, so git refused the local remote). The README creates the bare repo
   with `--initial-branch=main`. `tests/quickstart.sh [desktop]` runs the quick start as written.
+- **Links for people.** `read`, search hits, `create` and `edit` return `url` (a permalink at that revision, at the
+  section's heading or with the lines marked) and `url_latest` (on the branch); `history`, `revert` and `delete`
+  link the commit. The web address comes from an https or ssh remote, or the registry's `web_url`; a local
+  remote has none.
 
 ## 2.0.0 (2026-12-10)
 

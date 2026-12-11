@@ -797,6 +797,34 @@ def test_read_result_fits_the_callers_cap(env):
         parse_client_caps("copilot")
 
 
+def test_results_link_people_to_the_page(env):
+    """Agents paste a link and the person sees the page, rendered, at that spot: `url` is a permalink at the
+    revision returned, `url_latest` follows the branch."""
+    from workspace.store import heading_anchor, heading_anchors
+    svc, ws = env["svc"], env["ws"]
+    assert "url" not in svc.t_read(AGENT, "ws", "notes/mqtt.md")              # a file:// remote has no web page
+    ws.web_base = "https://git.example/org/kb"
+    head = ws.head()
+    r = svc.t_read(AGENT, "ws", "notes/traefik.md", heading="Runbooks")
+    assert r["url"] == f"https://git.example/org/kb/blob/{head}/notes/traefik.md#runbooks"
+    assert r["url_latest"] == "https://git.example/org/kb/blob/main/notes/traefik.md#runbooks"
+    r = svc.t_read(AGENT, "ws", "notes/traefik.md", lines="17-18")
+    assert r["url"] == f"https://git.example/org/kb/blob/{head}/notes/traefik.md?plain=1#L17-L18"
+    assert r["url_latest"].endswith("/blob/main/notes/traefik.md#certificates")    # the section line 17 is in
+    assert svc.t_read(AGENT, "ws", "notes/traefik.md")["url"].endswith(f"/blob/{head}/notes/traefik.md")
+    hit = svc.t_search(AGENT, "renewal logs stdout")[0]
+    assert hit["url"] == f"https://git.example/org/kb/blob/{head}/notes/traefik.md#certificates"
+    e = svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Eclipse Mosquitto", rev(ws, "notes/mqtt.md"))
+    assert e["url"] == f"https://git.example/org/kb/blob/{ws.head()}/notes/mqtt.md"
+    c = svc.t_create(AGENT, "ws", "notes/new page.md", "# New\n")
+    assert c["url"].endswith("/notes/new%20page.md") and c["url_latest"].endswith("/blob/main/notes/new%20page.md")
+    rv = svc.t_revert(AGENT, "ws", commits=[e["commit"]])
+    assert rv["url"] == f"https://git.example/org/kb/commit/{ws.head()}"
+    assert svc.t_history(AGENT, "ws", limit=1)[0]["url"] == f"https://git.example/org/kb/commit/{ws.head()}"
+    assert heading_anchor("Run `docker` [now](x) & then: *ok*") == "run-docker-now--then-ok"
+    assert [a for _, a in heading_anchors("# A\n\n## Notes\n\n## Notes\n")] == ["a", "notes", "notes-1"]
+
+
 # ---- store guidance: purpose, conventions and rules in the server instructions ---------------------------------
 
 MANIFEST = ("name: ws\nkind: workspace\npurpose: Platform systems and services\n"

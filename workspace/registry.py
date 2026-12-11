@@ -15,6 +15,8 @@ service rereads it on every sync, so adding, archiving or removing a store needs
                                    # gateway route granted to that audience
   owners: payments-kw-owners       # informational here; used by the provisioning job
   purpose: ...                     # informational here; store.yaml's purpose is what agents see
+  web_url: https://git.example.com/kb/payments   # where people view the repo (links in results), when it can't
+                                   # be derived from an https or ssh remote. GitHub-style /blob/ and /commit/ paths
 
 Git credentials: a GitHub App installation token for https:// remotes when WS_GITHUB_APP_ID is set (no keys per
 repo), else an SSH deploy key per store (WS_GIT_SSH_KEY_B64_<STORE>, falling back to WS_GIT_SSH_KEY_B64).
@@ -41,6 +43,7 @@ class StoreSpec:
     instructions: str | None = None
     archived: bool = False
     instance: str = "default"
+    web_url: str | None = None
 
 
 def _spec(name: str, d: dict, origin: str) -> StoreSpec:
@@ -54,7 +57,8 @@ def _spec(name: str, d: dict, origin: str) -> StoreSpec:
     ds = d.get("default_search")
     return StoreSpec(name=name, repo=str(d["repo"]), branch=str(d.get("branch") or "main"),
                      default_search=None if ds is None else bool(ds), instructions=inst,
-                     archived=bool(d.get("archived", False)), instance=str(d.get("instance") or "default"))
+                     archived=bool(d.get("archived", False)), instance=str(d.get("instance") or "default"),
+                     web_url=str(d["web_url"]).rstrip("/") if d.get("web_url") else None)
 
 
 def parse_ws_stores(value: str) -> list[StoreSpec]:

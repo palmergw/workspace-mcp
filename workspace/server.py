@@ -64,6 +64,8 @@ protected folders, size class, purpose, and where its conventions and rules live
   `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
   `changed_after`/`changed_before`. With no `stores`, it searches the default ones.
 - Read: `read` a whole file, one section (heading=) or a line range (lines='40-80'). Note the revision.
+- Links: results carry `url` (that revision, at that spot) and `url_latest`. Give people the link when you point
+  them at a page, instead of pasting the page.
 - Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
   revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If the file
   changed, re-read and redo. `create` adds a file. Never write secret values; name where a secret lives instead.
@@ -295,6 +297,7 @@ class Service:
             cur = stores.get(name)
             if cur and cur.remote == sp.repo and cur.branch == sp.branch:
                 cur.default_search, cur.instructions, cur.archived = sp.default_search, sp.instructions, sp.archived
+                cur.web_base = sp.web_url
             else:
                 if cur:
                     log.info("registry: %s moved to %s#%s", name, sp.repo, sp.branch)
@@ -462,7 +465,13 @@ class Service:
                     demote[n] = d
             except Exception:
                 pass
-        return self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote)
+        hits = self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote)
+        for h in hits:
+            head = self.index.head(h["store"])
+            if head:
+                a, b = (int(x) for x in h["lines"].split("-"))
+                h.update(self.stores[h["store"]].links(h["path"], head, lines=(a, b), heading=h["heading"] or None))
+        return hits
 
     def cap(self, who: Identity) -> int:
         client = (who.client or "").lower()
@@ -472,10 +481,16 @@ class Service:
         """The whole result, rules included, stays under the caller's cap, so a client that spills large tool
         results to a file still shows its model the page."""
         s = self.store(store)
-        text, rev = s.read_raw(path)
+        with s.lock:
+            text, rev = s.read_raw(path)
+            head = s.head()
         r = self.with_rules(who, [s.name], {"store": store, "path": path})
         budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
-        return {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
+        out = {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
+        rel = str(s.safe(path).relative_to(s.path))
+        lo, hi = (int(x) for x in out["lines"].split("-"))
+        out.update(s.links(rel, head, text, (lo, hi) if (heading or lines) else None, heading))
+        return out
 
     def t_list(self, who, store, prefix=""):
         self.store(store)
@@ -620,7 +635,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
         {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
-        commit. Returns store, path, heading, line range, snippet, revision and changed date."""
+        commit. Returns store, path, heading, line range, snippet, revision, changed date and `url`."""
         return run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
                         changed_before, key="hits", names=stores)
 
@@ -628,7 +643,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     def read(ctx: Context, store: str, path: str, heading: str | None = None, lines: str | None = None) -> dict:
         """Read a file with line numbers: whole, one section (heading='Runbooks', includes its sub-sections), a
         line range (lines='40-80', '120-' to the end, '-15' the first 15, or '82' for one line), or both (the
-        lines within that section). Returns the revision to pass to edit or delete."""
+        lines within that section). Returns the revision to pass to edit or delete, and `url` / `url_latest`:
+        links a person can open at that spot."""
         return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, store=store, path=path)
 
     @mcp.tool(name="list")
@@ -761,7 +777,8 @@ def from_env() -> tuple[Service, list[str]]:
                      ssh_command=None if https else ssh_command(sp.name),
                      token=app.provider(sp.repo) if (https and app) else None,
                      open_pr=app.pr_opener(sp.repo) if (https and app) else None,
-                     default_search=sp.default_search, instructions=sp.instructions, archived=sp.archived)
+                     default_search=sp.default_search, instructions=sp.instructions, archived=sp.archived,
+                     web_base=sp.web_url)
 
     static = {sp.name: sp for sp in parse_ws_stores(os.environ.get("WS_STORES", ""))}
     instance = os.environ.get("WS_INSTANCE", "default")

@@ -109,6 +109,27 @@ def section_span(text: str, heading: str) -> tuple[int, int]:
     return secs[i]["start"], end
 
 
+def heading_anchor(heading: str) -> str:
+    """The anchor GitHub gives a heading: markup dropped, lower-cased, punctuation removed, spaces to '-'."""
+    t = re.sub(r"`([^`]*)`", r"\1", heading)
+    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"<[^>]+>", "", t).strip().lower()
+    return re.sub(r"[^\w\- ]", "", t).replace(" ", "-")
+
+
+def heading_anchors(text: str) -> list[tuple[dict, str]]:
+    """Each heading section with its anchor; a repeated anchor gets -1, -2, ... as on GitHub."""
+    seen: Counter = Counter()
+    out = []
+    for sec in sections(text):
+        if not sec["heading"]:
+            continue
+        base = heading_anchor(sec["heading"])
+        out.append((sec, base if not seen[base] else f"{base}-{seen[base]}"))
+        seen[base] += 1
+    return out
+
+
 def fts_query(q: str) -> str:
     """Words and "quoted phrases" OR-ed together, so a plain question still finds pages; bm25 ranks pages
     that match more of them higher."""
@@ -239,6 +260,7 @@ class Store:
     lock: threading.RLock = field(default_factory=threading.RLock)
     health: dict = field(default_factory=dict)   # last sync / push outcomes, for /healthz and /metrics
     open_pr: Callable[[str, str, str, str], str] | None = None  # (head, base, title, body) -> PR URL (GitHub App)
+    web_base: str | None = None        # from the registry's web_url: where people view the repo
 
     def _env(self, extra: dict | None = None) -> dict:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -478,7 +500,8 @@ class Store:
         if not self.git("status", "--porcelain", "--", rel).strip():
             raise StoreError("no change: the new content equals the current content")
         commit = self._commit(who, message)
-        out = {"path": rel, "revision": None if text is None else blob_hash(text.encode()), "commit": commit[:12]}
+        out = {"path": rel, "revision": None if text is None else blob_hash(text.encode()), "commit": commit[:12],
+               **(self.links(rel, commit) if text is not None else self.commit_url(commit))}
         if text is not None:
             size, budget = len(text.encode()), self.budget_bytes()
             if size > budget:
@@ -508,7 +531,10 @@ class Store:
                                  f"write secret values; name where the secret lives instead (e.g. its vault path).")
 
     def web_url(self) -> str | None:
-        """The repo's web page, from its remote (https, ssh:// or scp-style); None for a local remote."""
+        """The repo's web page: the registry's web_url, else from the remote (https, ssh:// or scp-style); None
+        for a local remote."""
+        if self.web_base:
+            return self.web_base.rstrip("/")
         r = self.remote or ""
         if r.startswith("git@"):
             host, _, path = r[4:].partition(":")
@@ -519,6 +545,39 @@ class Store:
             return None
         host = "github.com" if host == "ssh.github.com" else host
         return f"https://{host}/{path.strip('/').removesuffix('.git')}"
+
+    def links(self, rel: str, commit: str, text: str | None = None, lines: tuple[int, int] | None = None,
+              heading: str | None = None) -> dict:
+        """Links a person can open: `url`, the page at `commit` (a permalink), and `url_latest`, on the branch.
+        A section (heading) opens rendered at its heading; a line range opens as source with the lines marked
+        (rendered markdown has no line anchors), and its url_latest opens rendered at the section it starts in.
+        Empty without a web address (a local remote)."""
+        web = self.web_url()
+        if not web:
+            return {}
+        anchor = None
+        if text is not None and (heading or lines):
+            secs = heading_anchors(text)
+            want = (heading or "").strip().lstrip("#").strip().lower()
+            for sec, a in secs:
+                if (heading and sec["heading"].lower() == want) or (not heading and sec["start"] <= lines[0]):
+                    anchor = a
+                    if heading:
+                        break
+        elif heading:
+            anchor = heading_anchor(heading)
+        path = urllib.parse.quote(rel)
+        url = f"{web}/blob/{commit}/{path}"
+        if lines and not heading:
+            url += f"?plain=1#L{lines[0]}-L{lines[1]}"
+        elif anchor:
+            url += f"#{anchor}"
+        latest = f"{web}/blob/{urllib.parse.quote(self.branch, safe='/')}/{path}" + (f"#{anchor}" if anchor else "")
+        return {"url": url, "url_latest": latest}
+
+    def commit_url(self, commit: str) -> dict:
+        web = self.web_url()
+        return {"url": f"{web}/commit/{commit}"} if web else {}
 
     def propose(self, who: Identity, path: str, change: Callable[[str | None], str | None], revision: str | None,
                 message: str, create: bool = False) -> dict:
@@ -640,7 +699,7 @@ class Store:
             if (author and an != author) or (session and sess != session) or not run_hit:
                 continue
             out.append({"commit": c[:12], "author": an, "time": at, "summary": subj, "client": client,
-                        "session": sess, "run": rn})
+                        "session": sess, "run": rn, **self.commit_url(c)})
             if len(out) >= limit:
                 break
         return out
@@ -708,7 +767,7 @@ class Store:
                 raise StoreError(f"store {self.name}: the revert would change protected files "
                                  f"({', '.join(blocked)}); those change only by a reviewed pull request")
             new = self._commit(replace(who, run=""), f"Revert {what}")  # unlabelled: a revert is not part of the run
-        return {"commit": new[:12], "reverted": [t[:12] for t in targets]}
+        return {"commit": new[:12], "reverted": [t[:12] for t in targets], **self.commit_url(new)}
 
 
 def apply_edit(text: str, old: str | None, new: str | None, heading: str | None = None,
@@ -948,6 +1007,12 @@ class Index:
                                    "path < ? ORDER BY path", (store, p, p + "\U0010ffff")).fetchall()
         return [{"path": r[0], "title": r[1], "size": r[2],
                  "changed": time.strftime("%Y-%m-%d", time.gmtime(r[3])) if r[3] else None} for r in rows]
+
+    def head(self, store: str) -> str | None:
+        """The commit the store's index reflects."""
+        with self.mu:
+            r = self.db.execute("SELECT head FROM heads WHERE store=?", (store,)).fetchone()
+        return r[0] if r else None
 
     def stats(self, store: str) -> tuple[int, int]:
         with self.mu:
