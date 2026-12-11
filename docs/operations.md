@@ -28,6 +28,15 @@ permissions nor paths inside a repo decide who sees what.
 | Gateway-signed JWT | `WS_JWT_JWKS_URL`, `WS_JWT_ISSUER`, `WS_JWT_AUDIENCE`, `WS_JWT_USER_CLAIM` (default `sub`) | the user claim. The client comes from `client_id`, `azp` or `appid`, else `X-Workspace-Client` | yes |
 | Gateway token + header | `WS_GATEWAY_TOKEN_<NAME>`; `WS_USER_HEADER` (default `x-workspace-user`), `WS_CLIENT_HEADER` | the header the gateway sets (`[\w.@+-]{1,128}`) | yes |
 | Direct token | `WS_TOKEN_<NAME>` | `<name>` | no: the service issues run IDs from the `run` label |
+| Caller file | `callers/<name>.yaml` in the registry, or a folder named by `WS_CALLERS` | `<name>` | no |
+
+**Adding and removing people without a redeploy (direct tokens).** A caller file holds the sha256 of that
+person's token, never the token: `token_sha256: <64 hex>` (optional `note:`). The service rereads the folder on
+every sync (`WS_SYNC_SECONDS`), so a new file lets the caller in after one sync and deleting it shuts them out.
+Make the token and its hash with
+`t=$(openssl rand -hex 24); echo "$t"; printf %s "$t" | sha256sum`; give the person the token, commit the hash.
+A file that doesn't parse, or holds anything but `name`, `token_sha256` and `note`, stops the reload: the last
+good set stays in force, and `/status` (`auth.callers_error`) and `/healthz` say why. Audit lines are unchanged.
 
 ### Behind LiteLLM
 
@@ -120,7 +129,8 @@ relies on that; `instructions` sends them only in the instructions, as before 2.
 
 ### Registry (`stores/<name>.yaml`)
 
-The service reads `repo`, `branch`, `default_search`, `instructions`, `archived` and `instance`. The provisioning
+The service reads `repo`, `branch`, `default_search`, `instructions`, `archived`, `instance` and `web_url` (where
+people view the repo, for links in results, when it can't be derived from the remote). The provisioning
 job reads `kind`, `writer`, `owners`, `readers` and `purpose`. See
 [`provision/registry-example/`](../provision/registry-example).
 

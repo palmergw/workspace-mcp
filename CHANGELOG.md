@@ -35,6 +35,9 @@
   and store paths are `/`-separated on every OS, so the server can run on native Windows (not yet tested there).
 - **Several servers per client.** The instructions, `stores` and `/status` name the instance (`WS_INSTANCE`) and
   say that other knowledge servers may be connected; tool descriptions no longer imply there is only one.
+- **Caller files.** Direct callers can come from `callers/<name>.yaml` (`token_sha256`) in the registry, or a
+  folder named by `WS_CALLERS`, reread every sync: add a file to let someone in, delete it to revoke. A bad file
+  keeps the last good set and shows in `/status` and `/healthz`. The registry also takes `web_url`.
 
 ## 2.0.0 (2026-12-10)
 

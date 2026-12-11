@@ -11,6 +11,8 @@ Config (environment):
   WS_INSTANCE          this instance's name: agents see it, and it serves only registry entries with this
                        `instance` (default 'default'; 'personal' under --stdio)
   WS_TOKEN_<NAME>      direct client token; <name> lower-cased, '_' -> '-', is the identity
+  WS_CALLERS           folder of caller files (<name>.yaml: token_sha256), reread every sync; default: the
+                       registry's callers/ folder. Adds and revokes direct callers without a redeploy
   WS_GATEWAY_TOKEN_<NAME>  gateway token; the gateway names the user in WS_USER_HEADER (x-workspace-user)
                        and may name the client in WS_CLIENT_HEADER (x-workspace-client)
   WS_JWT_JWKS_URL, WS_JWT_ISSUER, WS_JWT_AUDIENCE   accept gateway-signed JWTs; WS_JWT_USER_CLAIM (sub)
@@ -52,7 +54,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from .auth import Auth, JwtConfig
-from .registry import GitHubApp, StoreSpec, decode_key, load_registry, parse_ws_stores
+from .registry import GitHubApp, StoreSpec, decode_key, load_callers, load_registry, parse_ws_stores
 from .store import Identity, Index, Store, StoreError, apply_edit, heading_anchors, json_size, read_view
 
 log = logging.getLogger("workspace-mcp")
@@ -218,13 +220,14 @@ class Service:
                  make_store: Callable[[StoreSpec], Store] | None = None,
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
                  client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None,
-                 instance: str = "default"):
+                 instance: str = "default", callers: Callable[[], dict[str, str]] | None = None):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
         self.client_caps = client_caps or []
         self.local_user = local_user       # stdio: one person on their own machine, no tokens
         self.instance = instance
+        self.callers, self.callers_health = callers, {}
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
         if rules_delivery not in RULES_DELIVERY:
             raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
@@ -328,8 +331,24 @@ class Service:
         self.stores = stores
         self.index.forget(set(stores))
 
+    def reload_callers(self):
+        """Direct callers from caller files. A folder that fails to load changes nothing."""
+        if not self.callers:
+            return
+        try:
+            hashed = self.callers()
+            self.callers_health.update(ok=time.time(), error="")
+        except Exception as e:
+            self.callers_health.update(failed=time.time(), error=str(e)[:300])
+            log.error("callers: %s", e)
+            return
+        if set(hashed) != set(self.auth.hashed):
+            log.info("callers: %s", sorted(hashed))
+        self.auth.hashed = hashed
+
     def sync_all(self, full: bool = False):
         self.reload_registry()
+        self.reload_callers()
         for s in list(self.stores.values()):
             try:
                 with s.lock:
@@ -377,13 +396,16 @@ class Service:
                                 f"({s.health.get('push_error', '')})")
         if self.registry and now - self.registry_health.get("ok", 0) > self.health_max_age:
             problems.append(f"registry: not loaded ({self.registry_health.get('error') or 'not run'})")
+        if self.callers and now - self.callers_health.get("ok", 0) > self.health_max_age:
+            problems.append(f"callers: not loaded ({self.callers_health.get('error') or 'not run'})")
         return not problems, problems
 
     def status(self) -> dict:
         now = time.time()
         a = self.auth.describe()      # counts only: /status is open
         out = {"version": VERSION, "instance": self.instance, "uptime_s": int(now - self.started),
-               "auth": {"direct": len(a["direct"]), "gateways": len(a["gateways"]), "jwt": bool(a["jwt"])},
+               "auth": {"direct": len(a["direct"]), "gateways": len(a["gateways"]), "jwt": bool(a["jwt"]),
+                        **({"callers_error": self.callers_health.get("error") or None} if self.callers else {})},
                "instructions_chars": len(self.instructions), "stores": {}}
         for s in self.stores.values():
             n, size = self.index.stats(s.name)
@@ -938,6 +960,14 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
         def mine(specs: list[StoreSpec]) -> list[StoreSpec]:
             return list({**static, **{s.name: s for s in specs if s.instance == instance}}.values())
     stores = {} if registry else {name: make_store(sp) for name, sp in static.items()}
+    callers = None
+    if os.environ.get("WS_CALLERS", "").strip():
+        folder = Path(os.environ["WS_CALLERS"].strip())
+        callers = lambda: load_callers(folder)
+    elif src and ("://" in src or src.startswith("git@")):
+        callers = lambda: load_callers(reg_store.path / "callers")       # pulled by registry() just before
+    elif src:
+        callers = lambda: load_callers(Path(src) / "callers")
 
     tokens = {k[9:].lower().replace("_", "-"): v for k, v in os.environ.items() if k.startswith("WS_TOKEN_") and v}
     gateways = {k[17:].lower().replace("_", "-"): v for k, v in os.environ.items()
@@ -947,9 +977,9 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
         jwt_cfg = JwtConfig(os.environ["WS_JWT_JWKS_URL"], os.environ["WS_JWT_ISSUER"], os.environ["WS_JWT_AUDIENCE"],
                             os.environ.get("WS_JWT_USER_CLAIM", "sub"), name=os.environ.get("WS_JWT_NAME", "gateway"))
     try:
-        auth = Auth(tokens or ({"local": secrets.token_hex(16)} if stdio else {}), gateways, jwt_cfg,
+        auth = Auth(tokens or ({"local": secrets.token_hex(16)} if stdio else {}), {}, gateways, jwt_cfg,
                     os.environ.get("WS_USER_HEADER", "x-workspace-user").lower(),
-                    os.environ.get("WS_CLIENT_HEADER", "x-workspace-client").lower())
+                    os.environ.get("WS_CLIENT_HEADER", "x-workspace-client").lower(), callers_reloaded=bool(callers))
     except ValueError as e:
         raise SystemExit(str(e))
     hosts = [h.strip() for h in os.environ.get("WS_ALLOWED_HOSTS", "").split(",") if h.strip()]
@@ -970,7 +1000,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                   make_store=make_store, registry=registry,
                   rules_delivery=delivery, client_caps=caps,
                   local_user=(os.environ.get("WS_USER") or getpass.getuser()) if stdio else None,
-                  instance=instance)
+                  instance=instance, callers=callers)
     return svc, hosts
 
 
@@ -1042,6 +1072,9 @@ def main(argv=None):
                 svc.gc_all()
                 last_gc = time.monotonic()
     threading.Thread(target=loop, daemon=True).start()
+    if not (a.stdio or svc.auth.tokens or svc.auth.hashed or svc.auth.gateways or svc.auth.jwt):
+        log.warning("no callers yet: add a caller file (callers/<name>.yaml) or a token; until then every call is "
+                    "refused")
     if a.stdio:
         log.info("workspace-mcp %s over stdio for %s; stores: %s", VERSION, svc.local_user, sorted(svc.stores))
         build_mcp(svc, hosts).run("stdio")

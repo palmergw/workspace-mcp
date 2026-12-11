@@ -43,20 +43,22 @@ class JwtConfig:
 @dataclass
 class Auth:
     tokens: dict[str, str] = field(default_factory=dict)      # direct clients: name -> token
+    hashed: dict[str, str] = field(default_factory=dict)      # direct clients from caller files: name -> sha256
     gateways: dict[str, str] = field(default_factory=dict)    # gateways: name -> token
     jwt: JwtConfig | None = None
     user_header: str = "x-workspace-user"
     client_header: str = "x-workspace-client"
+    callers_reloaded: bool = False                            # caller files are read on every sync
 
     def __post_init__(self):
         self._jwks = None
         self._cache: dict[str, tuple[Caller, float]] = {}
         self._mu = threading.Lock()
-        if not (self.tokens or self.gateways or self.jwt):
-            raise ValueError("no way in: set WS_TOKEN_*, WS_GATEWAY_TOKEN_* or WS_JWT_*")
+        if not (self.tokens or self.gateways or self.jwt or self.callers_reloaded):
+            raise ValueError("no way in: set WS_TOKEN_*, WS_GATEWAY_TOKEN_*, WS_JWT_* or caller files")
 
     def describe(self) -> dict:
-        return {"direct": sorted(self.tokens), "gateways": sorted(self.gateways),
+        return {"direct": sorted({*self.tokens, *self.hashed}), "gateways": sorted(self.gateways),
                 "jwt": ({"issuer": self.jwt.issuer, "audience": self.jwt.audience} if self.jwt else None)}
 
     @staticmethod
@@ -72,7 +74,7 @@ class Auth:
         if not auth.lower().startswith("bearer "):
             return None
         token = auth[7:].strip()
-        name = self._match(self.tokens, token)
+        name = self._match(self.tokens, token) or self._match(self.hashed, hashlib.sha256(token.encode()).hexdigest())
         if name:
             return Caller(name=name)
         gw = self._match(self.gateways, token)

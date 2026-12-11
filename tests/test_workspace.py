@@ -1060,6 +1060,36 @@ def test_gateway_identity_from_header_and_jwt(tmp_path):
     srv.shutdown()
 
 
+def test_callers_are_added_and_revoked_without_a_redeploy(env, tmp_path):
+    """Direct tokens without a gateway: caller files (the token's sha256, never the token) are reread every sync."""
+    import hashlib
+    from workspace.registry import load_callers
+    svc = env["svc"]
+    folder = tmp_path / "callers"
+    svc.callers = lambda: load_callers(folder)
+    server, base = serve(svc)
+    url, token = base + "/mcp", "tok-" + "n" * 40
+    post = lambda: httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                              headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"})
+    assert post().status_code == 401
+    folder.mkdir()
+    (folder / "newcomer.yaml").write_text(f"token_sha256: {hashlib.sha256(token.encode()).hexdigest()}\n"
+                                          "note: joined the team in December\n")
+    svc.sync_all()
+    assert post().status_code != 401
+    commit = call_tools(url, "pytest", [("create", {"store": "ws", "path": "notes/hi.md", "content": "# Hi\n"})],
+                        token=token)[0]["commit"]
+    assert remote_log(env["bare"], "%an|%s")[0] == "newcomer|Create notes/hi.md" and commit
+    (folder / "broken.yaml").write_text("token: tok-plain-text\n")          # a raw token is refused, nothing changes
+    svc.sync_all()
+    assert post().status_code != 401 and "never the token" in svc.status()["auth"]["callers_error"]
+    (folder / "broken.yaml").unlink()
+    (folder / "newcomer.yaml").unlink()                                     # revoked
+    svc.sync_all()
+    assert post().status_code == 401 and svc.status()["auth"]["callers_error"] is None
+    server.should_exit = True
+
+
 def test_single_instance_lock(tmp_path):
     from workspace.server import single_instance
     fh = single_instance(tmp_path)
@@ -1243,7 +1273,7 @@ def test_rules_delivery_setting(env, delivery):
         assert "- ws (workspace): Platform systems and services\n  Its conventions and rules come back with your " \
                "first tool call." in svc.instructions
     with pytest.raises(ValueError):
-        Service({}, {}, rules_delivery="sometimes")
+        Service({}, {"a": "b"}, rules_delivery="sometimes")
 
 
 def test_health_status_and_metrics(env):
@@ -1420,6 +1450,12 @@ def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
     svc2.reload_registry()
     assert list(svc2.stores) == ["hr-notes"]
     monkeypatch.delenv("WS_GATEWAY_TOKEN_LITELLM")
+    (tmp_path / "reg" / "callers").mkdir()                       # the registry's caller files are a way in
+    (tmp_path / "reg" / "callers" / "pat.yaml").write_text("token_sha256: " + "a" * 64 + "\n")
+    svc3, _ = from_env()
+    svc3.sync_all()
+    assert svc3.auth.describe()["direct"] == ["pat"]
+    monkeypatch.delenv("WS_REGISTRY")
     with pytest.raises(SystemExit, match="no way in"):
         from_env()
 

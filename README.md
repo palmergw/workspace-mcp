@@ -167,6 +167,7 @@ takes identity from the first of these that is configured:
 | A gateway-signed JWT (LiteLLM `mcp_jwt_signer`) | `WS_JWT_JWKS_URL`, `WS_JWT_ISSUER`, `WS_JWT_AUDIENCE` | the `sub` claim (`WS_JWT_USER_CLAIM`) |
 | A gateway token plus a user header | `WS_GATEWAY_TOKEN_<NAME>` | the `X-Workspace-User` header |
 | Direct bearer tokens (small setups, service accounts) | `WS_TOKEN_<NAME>` | `<name>` |
+| Caller files: direct tokens added and revoked without a redeploy | `callers/<name>.yaml` (`token_sha256`) in the registry, or `WS_CALLERS` | `<name>` |
 
 **Git access.** Use a GitHub App for an organisation. Install it once on the org with Contents and Pull requests
 read/write, and set `WS_GITHUB_APP_ID`, `WS_GITHUB_APP_KEY_B64`, and on GHES `WS_GITHUB_API_URL`. With the App,

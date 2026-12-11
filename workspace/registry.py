@@ -18,6 +18,10 @@ service rereads it on every sync, so adding, archiving or removing a store needs
   web_url: https://git.example.com/kb/payments   # where people view the repo (links in results), when it can't
                                    # be derived from an https or ssh remote. GitHub-style /blob/ and /commit/ paths
 
+Direct callers can come from the registry too: callers/<name>.yaml holding `token_sha256: <hex>` (the sha256 of
+the caller's token, never the token). They are reread with the stores, so adding a file lets that caller in after
+one sync and deleting it shuts them out. WS_CALLERS names such a folder for deployments without a registry.
+
 Git credentials: a GitHub App installation token for https:// remotes when WS_GITHUB_APP_ID is set (no keys per
 repo), else an SSH deploy key per store (WS_GIT_SSH_KEY_B64_<STORE>, falling back to WS_GIT_SSH_KEY_B64).
 """
@@ -59,6 +63,27 @@ def _spec(name: str, d: dict, origin: str) -> StoreSpec:
                      default_search=None if ds is None else bool(ds), instructions=inst,
                      archived=bool(d.get("archived", False)), instance=str(d.get("instance") or "default"),
                      web_url=str(d["web_url"]).rstrip("/") if d.get("web_url") else None)
+
+
+CALLER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@\-]{0,99}")
+
+
+def load_callers(folder: Path) -> dict[str, str]:
+    """callers/<name>.yaml -> {name: sha256 hex}. A missing folder is no callers; a bad file stops the load, so a
+    typo can't silently shut everyone out or let a raw token sit in the repo."""
+    out = {}
+    if not folder.is_dir():
+        return out
+    for f in sorted(folder.glob("*.yaml")):
+        d = yaml.safe_load(f.read_text()) or {}
+        name = str(d.get("name") or f.stem) if isinstance(d, dict) else f.stem
+        if not isinstance(d, dict) or set(d) - {"name", "token_sha256", "note"}:
+            raise ValueError(f"callers/{f.name}: only name, token_sha256 and note are allowed (never the token itself)")
+        h = str(d.get("token_sha256") or "").strip().lower()
+        if not CALLER_NAME.fullmatch(name) or not re.fullmatch(r"[0-9a-f]{64}", h):
+            raise ValueError(f"callers/{f.name}: needs a usable name and token_sha256 (64 hex characters)")
+        out[name] = h
+    return out
 
 
 def parse_ws_stores(value: str) -> list[StoreSpec]:
