@@ -73,7 +73,8 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_SYNC_SECONDS` | 60 | Pull interval |
 | `WS_HEALTH_MAX_AGE` | max(300, 5×sync) | Seconds without a good sync before `/healthz` fails |
 | `WS_GC_HOURS` | 24 | `git gc` interval per clone (automatic maintenance is off) |
-| `WS_MAX_CHARS` | 40000 | Cap on a `read` response: keep it below the client model's tool-result limit |
+| `WS_MAX_CHARS` | 18000 | Cap on a `read` result, in bytes of its JSON with any rules it carries. Keep it below the smallest tool-result limit of your clients: Copilot CLI moves a result over 20,480 bytes to a temp file and shows its model a 500-character preview. A read past the cap stops early and says which `lines=` to read next |
+| `WS_MAX_CHARS_CLIENT` | none | Per-client caps, `client=bytes,…`, e.g. `copilot=12000,claude-code=40000`. The first entry that is part of the caller's client name (MCP `clientInfo.name`, or the gateway's client header; case ignored) wins. The audit log's `client` field shows the names your clients send |
 | `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
 | `WS_INSTRUCTIONS_MAX_CHARS` | 12000 | Cap on the whole instruction text; stores past it are summarised |
 | `WS_RULES_DELIVERY` | `both` | Where stores' rules reach agents: `instructions`, `first-call` (in a tool result) or `both`. See [Server instructions](#server-instructions) |

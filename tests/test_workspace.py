@@ -690,6 +690,26 @@ def test_read_views(env):
     assert big["truncated"].startswith("stopped at line 2")
 
 
+def test_read_result_fits_the_callers_cap(env):
+    """Copilot CLI moves a tool result over 20 KB to a file and shows its model a 500-char preview. The cap is on
+    the whole result as the client gets it (JSON, escapes and the rules included), per client if set."""
+    import pydantic_core
+    from workspace.server import parse_client_caps
+    svc, ws = env["svc"], env["ws"]
+    body = "".join(f"## Part {i}\n\nLine {i}: \"quoted\"\tand non-ASCII: café ✓ → ok.\n\n" for i in range(800))
+    push_owner_change(env, {"store.yaml": MANIFEST.format(rules="handbook/operating-rules.md"),
+                            "handbook/operating-rules.md": RULES, "handbook/conventions.md": CONVENTIONS,
+                            "notes/big.md": "# Big\n\n" + body})
+    svc.max_chars, svc.client_caps = 18000, parse_client_caps("copilot=12000, claude-code=40000")
+    for client, cap in [("pytest", 18000), ("GitHub-Copilot-CLI", 12000), ("claude-code", 40000)]:
+        r = svc.t_read(dataclasses.replace(AGENT, client=client), "ws", "notes/big.md")
+        size = len(pydantic_core.to_json(r, indent=2))
+        assert "store_rules" in r and "continue with lines=" in r["truncated"]
+        assert cap * 0.9 < size <= cap, (client, size)
+    with pytest.raises(ValueError):
+        parse_client_caps("copilot")
+
+
 # ---- store guidance: purpose, conventions and rules in the server instructions ---------------------------------
 
 MANIFEST = ("name: ws\nkind: workspace\npurpose: Platform systems and services\n"

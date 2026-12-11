@@ -908,18 +908,25 @@ def scope_span(text: str, heading: str | None, lines: str | None) -> tuple[int, 
     return a, b
 
 
+def json_size(text: str) -> int:
+    """Bytes `text` takes inside a JSON string, as the client receives it (UTF-8, escapes included)."""
+    return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+
+
 def read_view(text: str, revision: str, heading: str | None, lines: str | None, max_chars: int) -> dict:
-    """Numbered lines of the whole file, one section, or a line range, capped at max_chars."""
+    """Numbered lines of the whole file, one section, or a line range, capped at max_chars: bytes of the text as
+    JSON, which is what a client measures (tabs, quotes and newlines are escaped; non-ASCII is several bytes)."""
     all_lines = text.split("\n")
     total = len(all_lines)
     lo, hi = scope_span(text, heading, lines)
     out, size, last = [], 0, lo - 1
     for n in range(lo, hi + 1):
         row = f"{n:>5}\t{all_lines[n - 1]}"
-        if size + len(row) + 1 > max_chars and out:
+        cost = json_size(row) + 2                    # + the escaped newline
+        if size + cost > max_chars and out:
             break
         out.append(row)
-        size += len(row) + 1
+        size += cost
         last = n
     res = {"revision": revision, "total_lines": total, "total_bytes": len(text.encode()), "lines": f"{lo}-{last}",
            "text": "\n".join(out)}

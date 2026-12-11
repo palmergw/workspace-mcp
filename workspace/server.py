@@ -16,7 +16,10 @@ Config (environment):
   WS_GITHUB_APP_ID, WS_GITHUB_APP_KEY_B64, WS_GITHUB_API_URL   git over https with App installation tokens
   WS_GIT_SSH_KEY_B64[_<STORE>]  git over ssh with a deploy key per store (home)
   WS_ALLOWED_HOSTS     comma list of Host headers accepted (DNS-rebinding protection). Default: localhost only
-  WS_MAX_CHARS         response cap for read (default 40000)
+  WS_MAX_CHARS         size cap for a read result, in bytes of its JSON (default 18000: Copilot CLI moves a
+                       tool result over 20 KB to a file and shows its model a short preview)
+  WS_MAX_CHARS_CLIENT  per-client caps, client=bytes,...: the first whose name is part of the caller's client
+                       name (case ignored) wins, e.g. "copilot=12000,claude-code=40000"
   WS_LARGE_FILES       file count from which a store is 'large' (default 2000; calibrate)
   WS_SYNC_SECONDS      how often to pull every store (default 60)
   WS_HEALTH_MAX_AGE    seconds since a store's last good sync before /healthz fails (default max(300, 5 x sync))
@@ -48,7 +51,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 from .auth import Auth, JwtConfig
 from .registry import GitHubApp, StoreSpec, decode_key, load_registry, parse_ws_stores
-from .store import Identity, Index, Store, StoreError, apply_edit, read_view
+from .store import Identity, Index, Store, StoreError, apply_edit, json_size, read_view
 
 log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
@@ -178,15 +181,32 @@ def run_label(value: str | None) -> str:
     return value
 
 
+READ_OVERHEAD = 400      # bytes of a read result besides its text: keys, indentation, revision, line counts
+
+
+def parse_client_caps(value: str) -> list[tuple[str, int]]:
+    """WS_MAX_CHARS_CLIENT: 'copilot=12000,claude-code=40000' -> [('copilot', 12000), ('claude-code', 40000)]."""
+    out = []
+    for part in (value or "").split(","):
+        if part.strip():
+            name, _, n = part.partition("=")
+            if not name.strip() or not n.strip().isdigit():
+                raise ValueError(f"WS_MAX_CHARS_CLIENT: {part.strip()!r} is not client=bytes")
+            out.append((name.strip().lower(), int(n)))
+    return out
+
+
 class Service:
-    def __init__(self, stores: dict[str, Store], auth: Auth | dict[str, str], max_chars: int = 40000,
+    def __init__(self, stores: dict[str, Store], auth: Auth | dict[str, str], max_chars: int = 18000,
                  large_files: int = 2000, must_chars: int = 1500, index_path: str = ":memory:",
                  instructions_max: int = 12000, health_max_age: float = 300,
                  make_store: Callable[[StoreSpec], Store] | None = None,
-                 registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both"):
+                 registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
+                 client_caps: list[tuple[str, int]] | None = None):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
+        self.client_caps = client_caps or []
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
         if rules_delivery not in RULES_DELIVERY:
             raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
@@ -442,11 +462,18 @@ class Service:
                 pass
         return self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote)
 
+    def cap(self, who: Identity) -> int:
+        client = (who.client or "").lower()
+        return next((n for name, n in self.client_caps if name in client), self.max_chars)
+
     def t_read(self, who, store, path, heading=None, lines=None):
+        """The whole result, rules included, stays under the caller's cap, so a client that spills large tool
+        results to a file still shows its model the page."""
         s = self.store(store)
         text, rev = s.read_raw(path)
-        return self.with_rules(who, [s.name], {"store": store, "path": path,
-                                               **read_view(text, rev, heading, lines, self.max_chars)})
+        r = self.with_rules(who, [s.name], {"store": store, "path": path})
+        budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
+        return {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
 
     def t_list(self, who, store, prefix=""):
         self.store(store)
@@ -774,13 +801,17 @@ def from_env() -> tuple[Service, list[str]]:
     delivery = os.environ.get("WS_RULES_DELIVERY", "both").strip().lower()
     if delivery not in RULES_DELIVERY:
         raise SystemExit(f"WS_RULES_DELIVERY must be one of {', '.join(RULES_DELIVERY)}, not {delivery!r}")
-    svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "40000")),
+    try:
+        caps = parse_client_caps(os.environ.get("WS_MAX_CHARS_CLIENT", ""))
+    except ValueError as e:
+        raise SystemExit(str(e))
+    svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "18000")),
                   int(os.environ.get("WS_LARGE_FILES", "2000")), int(os.environ.get("WS_MUST_MAX_CHARS", "1500")),
                   index_path=str(data / "index" / "index.sqlite"),
                   instructions_max=int(os.environ.get("WS_INSTRUCTIONS_MAX_CHARS", "12000")),
                   health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
                   make_store=make_store, registry=registry,
-                  rules_delivery=delivery)
+                  rules_delivery=delivery, client_caps=caps)
     return svc, hosts
 
 

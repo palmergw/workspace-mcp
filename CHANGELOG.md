@@ -6,6 +6,9 @@
   client's first call of any tool, since some clients (Copilot CLI) drop server instructions. A summary store's rules
   come with the first call of any tool that names it. `WS_RULES_DELIVERY=instructions|first-call|both` (default
   both).
+- **Reads fit every client.** `WS_MAX_CHARS` now counts the bytes of the whole result as the client receives it
+  (JSON escapes, non-ASCII and any rules included) and defaults to 18000, below Copilot CLI's 20,480-byte inline
+  limit (was 40000 characters of text). `WS_MAX_CHARS_CLIENT` sets a cap per client.
 
 ## 2.0.0 (2026-12-10)
 
