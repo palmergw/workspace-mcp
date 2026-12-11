@@ -33,6 +33,8 @@
   port, token or App; git uses their own credentials and writes are attributed to `WS_USER` or the login name.
   `cli check --stdio "<command>"` checks one. The instance lock falls back to `msvcrt` where there is no `fcntl`,
   and store paths are `/`-separated on every OS, so the server can run on native Windows (not yet tested there).
+- **Several servers per client.** The instructions, `stores` and `/status` name the instance (`WS_INSTANCE`) and
+  say that other knowledge servers may be connected; tool descriptions no longer imply there is only one.
 
 ## 2.0.0 (2026-12-10)
 

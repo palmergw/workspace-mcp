@@ -8,7 +8,8 @@ Config (environment):
   WS_DATA              data dir: clones, search index, git HOME, known_hosts, instance lock. Default /data
   WS_REGISTRY          store registry: a git URL (url[#branch]) or a local path. See registry.py
   WS_STORES            name=git-url[#branch];...  stores without a registry (merged with it; the registry wins)
-  WS_INSTANCE          serve only registry entries with this `instance` (default 'default')
+  WS_INSTANCE          this instance's name: agents see it, and it serves only registry entries with this
+                       `instance` (default 'default'; 'personal' under --stdio)
   WS_TOKEN_<NAME>      direct client token; <name> lower-cased, '_' -> '-', is the identity
   WS_GATEWAY_TOKEN_<NAME>  gateway token; the gateway names the user in WS_USER_HEADER (x-workspace-user)
                        and may name the client in WS_CLIENT_HEADER (x-workspace-client)
@@ -58,9 +59,10 @@ log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
 VERSION = "2.0.0"
 
-BASE_INSTRUCTIONS = """Shared knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
-Stores are git repos of markdown. `stores` lists them with kind (workspace = writable, mirror = read-only),
-protected folders, size class, purpose, and where its conventions and rules live.
+BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
+Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
+read-only), protected folders, size class, purpose, and where its conventions and rules live. Other knowledge
+servers may be connected too, each with its own stores: search the one whose stores cover the topic.
 - Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too). One hit per page. Narrow with
   `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
   `changed_after`/`changed_before`. With no `stores`, it searches the default ones.
@@ -104,15 +106,20 @@ def default_search(s: Store, m: dict) -> bool:
 RULES_DELIVERY = ("instructions", "first-call", "both")
 
 
-def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, delivery: str = "both"
-             ) -> tuple[str, dict[str, dict], dict[str, str], set[str]]:
+def instance_line(instance: str) -> str:
+    return (f"This server is instance '{instance}'. The stores below live on it; stores on other connected "
+            f"knowledge servers are separate, and a page's `url` says where it lives.")
+
+
+def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, delivery: str = "both",
+             instance: str = "default") -> tuple[str, dict[str, dict], dict[str, str], set[str]]:
     """The instruction text, a per-store status for `stores`, per store the rules text to return in a tool
     result, and the stores whose rules go with a caller's first call of any tool (the full stores, unless
     delivery is 'instructions'). A summary store's rules go with the first call that names it. A guidance page
     is served only from its '## Must' section, which is capped at max_chars; the service never writes guidance
     pages (they are protected), so no caller can write its own rules."""
     blocks, status, rules_text, first_call = [], {}, {}, set()
-    used = len(BASE_INSTRUCTIONS) + len(GUIDANCE_HEADER)
+    used = len(BASE_INSTRUCTIONS) + len(GUIDANCE_HEADER) + len(instance_line(instance)) + 2
     for name, s in stores.items():
         try:
             m = s.manifest()
@@ -170,7 +177,8 @@ def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, d
         status[name] = st
         blocks.append(block)
         used += len(block) + 1
-    text = BASE_INSTRUCTIONS + ("\n\n" + GUIDANCE_HEADER + "\n" + "\n".join(blocks) if blocks else "")
+    text = BASE_INSTRUCTIONS + "\n\n" + instance_line(instance) + \
+        ("\n\n" + GUIDANCE_HEADER + "\n" + "\n".join(blocks) if blocks else "")
     return text, status, rules_text, first_call
 
 
@@ -209,12 +217,14 @@ class Service:
                  instructions_max: int = 12000, health_max_age: float = 300,
                  make_store: Callable[[StoreSpec], Store] | None = None,
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
-                 client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None):
+                 client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None,
+                 instance: str = "default"):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
         self.client_caps = client_caps or []
         self.local_user = local_user       # stdio: one person on their own machine, no tokens
+        self.instance = instance
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
         if rules_delivery not in RULES_DELIVERY:
             raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
@@ -347,7 +357,7 @@ class Service:
         """Rebuild the instructions from the stores' declarations. New clients get the new text on their next
         initialize or discover; a client already connected keeps what it got."""
         text, self.guidance_status, self.rules_text, self.first_call_rules = guidance(
-            self.stores, self.must_chars, self.instructions_max, self.rules_delivery)
+            self.stores, self.must_chars, self.instructions_max, self.rules_delivery, self.instance)
         if text != self.instructions:
             self.instructions = text
             log.info("instructions rebuilt (%d chars)", len(text))
@@ -372,7 +382,7 @@ class Service:
     def status(self) -> dict:
         now = time.time()
         a = self.auth.describe()      # counts only: /status is open
-        out = {"version": VERSION, "uptime_s": int(now - self.started),
+        out = {"version": VERSION, "instance": self.instance, "uptime_s": int(now - self.started),
                "auth": {"direct": len(a["direct"]), "gateways": len(a["gateways"]), "jwt": bool(a["jwt"])},
                "instructions_chars": len(self.instructions), "stores": {}}
         for s in self.stores.values():
@@ -718,16 +728,18 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
 
     @mcp.tool()
     def stores(ctx: Context) -> dict:
-        """List the stores: kind (workspace = writable, mirror = read-only), whether it is writable, protected
-        folders (changed only by pull request), whether it is searched by default, file count, size class, purpose,
-        and its conventions and rules pages. Small stores may be cloned and grepped; search large ones here."""
-        return run_tool(ctx, "stores", svc.t_stores, key="stores")
+        """List this server's stores (other knowledge servers you are connected to have their own): kind
+        (workspace = writable, mirror = read-only), whether it is writable, protected folders (changed only by pull
+        request), whether it is searched by default, file count, size class, purpose, and its conventions and
+        rules pages. Small stores may be cloned and grepped; search large ones here."""
+        r = run_tool(ctx, "stores", svc.t_stores, key="stores")
+        return {"instance": svc.instance, "note": instance_line(svc.instance), **r}
 
     @mcp.tool()
     def search(ctx: Context, query: str, stores: list[str] | None = None,
                filters: dict[str, str | list[str] | dict[str, str]] | None = None, path: str | None = None,
                changed_after: str | None = None, changed_before: str | None = None, limit: int = 10) -> dict:
-        """Ranked keyword search. Words are OR-ed and ranked by how well a section matches, so plain questions work;
+        """Ranked keyword search over this server's stores. Words are OR-ed and ranked by how well a section matches, so plain questions work;
         use "quoted phrases" for exact sequences. One hit per page: its best section, plus other matching sections
         in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
@@ -906,7 +918,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                      web_base=sp.web_url)
 
     static = {sp.name: sp for sp in parse_ws_stores(os.environ.get("WS_STORES", ""))}
-    instance = os.environ.get("WS_INSTANCE", "default")
+    instance = os.environ.get("WS_INSTANCE") or ("personal" if stdio else "default")
     registry = None
     src = os.environ.get("WS_REGISTRY", "").strip()
     if src:
@@ -957,7 +969,8 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                   health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
                   make_store=make_store, registry=registry,
                   rules_delivery=delivery, client_caps=caps,
-                  local_user=(os.environ.get("WS_USER") or getpass.getuser()) if stdio else None)
+                  local_user=(os.environ.get("WS_USER") or getpass.getuser()) if stdio else None,
+                  instance=instance)
     return svc, hosts
 
 

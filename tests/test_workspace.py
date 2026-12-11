@@ -875,6 +875,19 @@ def test_guidance_inlines_must_sections_from_protected_pages(env):
     assert st["instructions"] == "full"
 
 
+def test_instance_is_named_for_clients_with_several_servers(env):
+    svc = env["svc"]
+    svc.instance = "team-platform"
+    svc.refresh_guidance()
+    assert "This server is instance 'team-platform'" in svc.instructions
+    assert "servers may be connected too, each with its own stores" in svc.instructions
+    server, base = serve(svc)
+    st = call_tools(base + "/mcp", "pytest", [("stores", {})])[0]
+    assert st["instance"] == "team-platform" and "other connected knowledge servers" in st["note"] and st["stores"]
+    assert httpx.get(f"{base}/status").json()["instance"] == "team-platform"
+    server.should_exit = True
+
+
 def test_guidance_pages_are_protected_wherever_they_live(env):
     """No caller may write the rules it is given: the pages store.yaml names are protected even outside handbook/."""
     svc, ws = env["svc"], env["ws"]

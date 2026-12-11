@@ -67,7 +67,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_DATA` | `/data` | Clones, search index (`index/index.sqlite`), git HOME, known_hosts, instance lock |
 | `WS_REGISTRY` | none | Store registry: a git URL (`url#branch`) or a path; reread every sync |
 | `WS_STORES` | none | `name=url[#branch];…` for deployments without a registry |
-| `WS_INSTANCE` | `default` | Serve only registry entries with this `instance` |
+| `WS_INSTANCE` | `default` (`personal` with `--stdio`) | The instance's name, shown to agents in the instructions and `stores` so a client connected to several servers can tell them apart. Serves only registry entries with this `instance` |
 | `WS_GITHUB_APP_ID`, `WS_GITHUB_APP_KEY_B64`, `WS_GITHUB_API_URL` | none | git over https with App installation tokens (GHES: `https://host/api/v3`). The App needs Contents and Pull requests: read and write |
 | `WS_GIT_SSH_KEY_B64[_<STORE>]` | none | git over ssh with a deploy key |
 | `WS_ALLOWED_HOSTS` | localhost | Host headers accepted (DNS-rebinding protection): set it to the public host name |
