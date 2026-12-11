@@ -4,10 +4,10 @@ The service is the only writer of a workspace store. Every write runs under the 
 pull, check the caller's revision, change the file, commit as the caller, push, reindex.
 A revision is the file's git blob hash, so one read from a local clone is valid too.
 
-Who may see or call what is decided upstream, by the MCP gateway (or, at home, by who holds a token). The service
+Who may see or call what is decided upstream, by the MCP gateway (or, without one, by who holds a token). The service
 does not filter what a caller sees. It refuses writes only for reasons that hold whoever is calling: a mirror is
 written only by its sync job, an archived store is read-only, and protected pages (a store's guidance pages and the
-folders store.yaml lists) change only by a reviewed pull request to the repo.
+folders store.yaml lists) change only by a reviewed pull request (propose=true opens one).
 No MCP code here; server.py wraps this.
 """
 from __future__ import annotations
