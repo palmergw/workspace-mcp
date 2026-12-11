@@ -31,7 +31,7 @@ volume is only a cache that git can rebuild.
 | Tool | What it does |
 |---|---|
 | `stores` | Lists the stores: kind (workspace or mirror), whether it's writable, protected folders, size, purpose, and its rules pages |
-| `search` | Ranked keyword search with one hit per page. Filters by store, folder, frontmatter fields (a value, a list, a date range) and change date |
+| `search` | Ranked keyword search with one hit per page. Filters by store, folder, frontmatter fields (a value, a list, a date range), change date and `links_to` (backlinks, from relative links and `[[wikilinks]]`) |
 | `read` | A whole page, one section (`heading=`) or lines (`lines='40-80'`), with a `revision` |
 | `list` | Files under a folder, with titles, sizes and dates |
 | `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit |
@@ -70,7 +70,7 @@ volume is only a cache that git can rebuild.
 - **Undo without an MCP client:** `python -m workspace.cli runs --store S` lists recent runs, and
   `python -m workspace.cli revert --store S --run ID` undoes one.
 - **Garden:** `python -m workspace.cli garden <clone>` lists pages over the size budget, stale `verified` dates,
-  missing titles and broken links.
+  missing titles, broken links, and `[[wikilinks]]` that match no page title, alias or file name.
 - **Owners change protected pages by merging a pull request.** That covers `store.yaml`, `handbook/` and the rules
   pages.
 

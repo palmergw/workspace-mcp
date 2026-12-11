@@ -485,7 +485,7 @@ class Service:
         return out
 
     def t_search(self, who, query, stores=None, filters=None, limit=10, path=None, changed_after=None,
-                 changed_before=None):
+                 changed_before=None, links_to=None):
         if stores:
             unknown = [n for n in stores if n not in self.stores]
             if unknown:
@@ -507,7 +507,8 @@ class Service:
                     demote[n] = d
             except Exception:
                 pass
-        hits = self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote)
+        hits = self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote,
+                                 links_to=links_to)
         for h in hits:
             head = self.index.head(h["store"])
             if head:
@@ -758,17 +759,20 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         return {"instance": svc.instance, "note": instance_line(svc.instance), **r}
 
     @mcp.tool()
-    def search(ctx: Context, query: str, stores: list[str] | None = None,
+    def search(ctx: Context, query: str = "", stores: list[str] | None = None,
                filters: dict[str, str | list[str] | dict[str, str]] | None = None, path: str | None = None,
-               changed_after: str | None = None, changed_before: str | None = None, limit: int = 10) -> dict:
+               changed_after: str | None = None, changed_before: str | None = None, limit: int = 10,
+               links_to: str | None = None) -> dict:
         """Ranked keyword search over this server's stores. Words are OR-ed and ranked by how well a section matches, so plain questions work;
         use "quoted phrases" for exact sequences. One hit per page: its best section, plus other matching sections
         in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
         {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
-        commit. Returns store, path, heading, line range, snippet, revision, changed date and `url`."""
+        commit. links_to: a page's path: only pages that link to it (backlinks, by relative link or [[wikilink]]);
+        with no query, every such page. Returns store, path, heading, line range, snippet, revision, changed date
+        and `url`."""
         return run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
-                        changed_before, key="hits", names=stores)
+                        changed_before, links_to, key="hits", names=stores)
 
     @mcp.tool()
     def read(ctx: Context, store: str | None = None, path: str | None = None, heading: str | None = None,

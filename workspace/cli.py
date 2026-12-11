@@ -14,14 +14,14 @@ check tests a running service as you: health, auth, tools, a read and a search; 
 edits and reverts a page under --folder (two commits, no file left). With --stdio it starts that command and checks
 it over stdin/stdout instead (a personal instance: no URL, no token).
 garden reads a local clone and needs no service: pages over the size budget, stale `verified` dates, missing
-titles and broken relative links. A scheduled gardener agent runs it and fixes what it finds.
+titles, broken relative links, and [[wikilinks]] that match no page title, alias or file name (or no heading). A scheduled gardener agent runs it and fixes what it finds.
 """
 from __future__ import annotations
 
 import argparse, asyncio, json, os, re, sys, time
 from pathlib import Path
 
-from .store import parse_frontmatter
+from .store import WIKILINK, heading_anchors, parse_frontmatter
 
 
 def call(tool: str, args: dict) -> dict:
@@ -209,8 +209,29 @@ def cmd_check(a):
 LINK = re.compile(r"\]\(([^)#\s]+\.md)(?:#[^)]*)?\)")
 
 
+def wikilink_names(root: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """For [[wikilinks]]: lower-cased frontmatter title, then aliases, then file name -> page; and each page's
+    headings and their anchors (lower-cased)."""
+    names, by_stem, pages = {}, {}, {}
+    for f in sorted(root.rglob("*.md")):
+        rel = f.relative_to(root).as_posix()
+        if rel.startswith(".git/") or f.is_symlink():
+            continue
+        text = f.read_text(errors="replace")
+        fm = parse_frontmatter(text)
+        pages[rel] = {h.lower() for sec, a in heading_anchors(text) for h in (sec["heading"], a)}
+        if fm.get("title"):
+            names.setdefault(str(fm["title"]).strip().lower(), rel)
+        aliases = fm.get("aliases")
+        for al in ([aliases] if isinstance(aliases, str) else aliases or []):
+            by_stem.setdefault(str(al).strip().lower(), rel)
+        by_stem.setdefault(f.stem.lower(), rel)
+    return {**by_stem, **names}, pages
+
+
 def garden(root: Path, budget_kb: float = 20, stale_days: int = 120) -> list[dict]:
     out, now = [], time.time()
+    names, pages = wikilink_names(root)
     for f in sorted(root.rglob("*.md")):
         rel = f.relative_to(root).as_posix()
         if rel.startswith(".git/") or f.is_symlink():
@@ -236,6 +257,14 @@ def garden(root: Path, budget_kb: float = 20, stale_days: int = 120) -> list[dic
             dest = (f.parent / target).resolve()
             if not dest.exists():
                 out.append({"path": rel, "issue": "broken link", "detail": target})
+        for m in WIKILINK.finditer(text):
+            title, heading = m.group(1).strip(), (m.group(2) or "").strip()
+            target = names.get(title.lower())
+            if not target:
+                out.append({"path": rel, "issue": "unresolved wikilink", "detail": m.group(0)})
+            elif heading and heading.lower() not in pages[target]:
+                out.append({"path": rel, "issue": "wikilink to a missing heading",
+                            "detail": f"{m.group(0)} -> {target}"})
     return out
 
 

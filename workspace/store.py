@@ -130,6 +130,39 @@ def heading_anchors(text: str) -> list[tuple[dict, str]]:
     return out
 
 
+WIKILINK = re.compile(r"\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|[^\[\]]*)?\]\]")
+MDLINK = re.compile(r"\]\(<?([^)<>#\s]+\.md)>?(?:#[^)]*)?\)")
+
+
+def page_links(rel: str, text: str) -> set[str]:
+    """What a page links to, as index keys: a relative .md link as the store path it resolves to; a wikilink
+    ([[Title]], [[Title#Heading]], [[Title|shown]]) as 'title:<title, lower-cased>', resolved at query time
+    against titles, aliases and file names."""
+    out = set()
+    for target in MDLINK.findall(text):
+        target = urllib.parse.unquote(target)
+        if "://" in target:
+            continue
+        base = PurePosixPath("/") if target.startswith("/") else PurePosixPath("/" + rel).parent
+        parts = []
+        for part in (base / target.lstrip("/")).parts[1:]:
+            if part == "..":
+                parts = parts[:-1]
+            elif part != ".":
+                parts.append(part)
+        out.add("/".join(parts))
+    for title, _ in WIKILINK.findall(text):
+        out.add("title:" + title.strip().lower())
+    return out
+
+
+def link_keys(rel: str, fm: dict, title: str) -> list[str]:
+    """The keys that link to a page: its path, and 'title:' + its title, aliases and file name."""
+    names = {title, PurePosixPath(rel).stem, *([fm["aliases"]] if isinstance(fm.get("aliases"), str) else
+                                               fm.get("aliases") or [])}
+    return [rel] + sorted({"title:" + str(n).strip().lower() for n in names if str(n).strip()})
+
+
 def fts_query(q: str) -> str:
     """Words and "quoted phrases" OR-ed together, so a plain question still finds pages; bm25 ranks pages
     that match more of them higher."""
@@ -891,7 +924,7 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
 
 # ---- search index -----------------------------------------------------------------------------------------------
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 
 def _date_epoch(value: str, field_name: str) -> int:
@@ -917,13 +950,16 @@ class Index:
             row = self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
             if not row or row[0] != SCHEMA_VERSION:
                 self.db.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sec; "
-                                      "DROP TABLE IF EXISTS heads;")
+                                      "DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS links;")
             self.db.executescript("""
               CREATE TABLE IF NOT EXISTS files(store TEXT, path TEXT, title TEXT, size INT, changed INT,
                                                revision TEXT, fm TEXT, r0 INT, r1 INT, PRIMARY KEY(store, path));
               CREATE VIRTUAL TABLE IF NOT EXISTS sec USING fts5(store UNINDEXED, path, heading, body, meta,
                                                start UNINDEXED, end UNINDEXED, tokenize='porter unicode61');
-              CREATE TABLE IF NOT EXISTS heads(store TEXT PRIMARY KEY, head TEXT);""")
+              CREATE TABLE IF NOT EXISTS heads(store TEXT PRIMARY KEY, head TEXT);
+              CREATE TABLE IF NOT EXISTS links(store TEXT, src TEXT, dst TEXT);
+              CREATE INDEX IF NOT EXISTS links_dst ON links(store, dst);
+              CREATE INDEX IF NOT EXISTS links_src ON links(store, src);""")
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
             self.db.commit()
 
@@ -938,6 +974,7 @@ class Index:
                 if old and old[0] is not None:    # a file's sections have consecutive rowids: delete by range
                     self.db.execute("DELETE FROM sec WHERE rowid BETWEEN ? AND ?", old)
                 self.db.execute("DELETE FROM files WHERE store=? AND path=?", (store.name, rel))
+                self.db.execute("DELETE FROM links WHERE store=? AND src=?", (store.name, rel))
             try:
                 store.safe(rel)
             except StoreError:
@@ -954,6 +991,7 @@ class Index:
             ids = [self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?)",
                                    (store.name, rel, s["heading"] or title, s["body"], meta, s["start"], s["end"])
                                    ).lastrowid for s in sections(text)]
+            self.db.executemany("INSERT INTO links VALUES(?,?,?)", [(store.name, rel, d) for d in page_links(rel, text)])
             self.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)",
                             (store.name, rel, title, len(data), changed or 0, blob_hash(data),
                              json.dumps(fm, default=str), min(ids) if ids else None, max(ids) if ids else None))
@@ -995,6 +1033,7 @@ class Index:
                 times = self._times(store, None)
                 self.db.execute("DELETE FROM sec WHERE store=?", (store.name,))
                 self.db.execute("DELETE FROM files WHERE store=?", (store.name,))
+                self.db.execute("DELETE FROM links WHERE store=?", (store.name,))
                 changed = store.files()
             else:
                 times = self._times(store, f"{row[0]}..{head}")
@@ -1016,22 +1055,36 @@ class Index:
         with self.mu:
             gone = [r[0] for r in self.db.execute("SELECT store FROM heads").fetchall() if r[0] not in keep]
             for s in gone:
-                for t in ("sec", "files", "heads"):
+                for t in ("sec", "files", "heads", "links"):
                     self.db.execute(f"DELETE FROM {t} WHERE store=?", (s,))
             self.db.commit()
         return gone
 
     def search(self, query: str, stores: list[str], filters: dict | None = None, limit: int = 10,
                path: str | None = None, changed_after: str | None = None, changed_before: str | None = None,
-               demote: dict[str, dict] | None = None, per_file: bool = True) -> list[dict]:
+               demote: dict[str, dict] | None = None, per_file: bool = True, links_to: str | None = None
+               ) -> list[dict]:
         """filters: frontmatter field -> exact value, a list (any of), or {"after": x, "before": y} (string
         order, so ISO dates work). A list-valued field matches if any element does. demote: store -> {paths:
         [globs], where: {field: [values]}}; demoted pages come after every page that isn't. per_file: one
         hit per file (its best section), with up to five other matching sections in `also`."""
         if not stores:
             return []
-        q = fts_query(query)
+        if not (query or "").strip():
+            if not links_to:
+                raise StoreError("empty query")
+            query = None                                  # backlinks alone: every page that links to it
+        q = fts_query(query) if query else None
         where, args = [f"sec.store IN ({','.join('?' * len(stores))})"], list(stores)
+        if links_to:
+            target = links_to.strip().lstrip("/")
+            with self.mu:
+                row = self.db.execute("SELECT title, fm FROM files WHERE path=? AND store IN (%s) LIMIT 1"
+                                      % ",".join("?" * len(stores)), [target, *stores]).fetchone()
+            keys = link_keys(target, json.loads(row[1]) if row and row[1] else {}, row[0] if row else "")
+            where.append(f"EXISTS (SELECT 1 FROM links l WHERE l.store = sec.store AND l.src = sec.path AND l.dst IN "
+                         f"({','.join('?' * len(keys))}))")
+            args += keys
         for k, v in (filters or {}).items():
             if not re.fullmatch(r"[A-Za-z0-9_\-]+", k):
                 raise StoreError(f"bad filter field {k!r}")
@@ -1060,14 +1113,22 @@ class Index:
         if changed_before:
             where.append("files.changed < ?"); args.append(_date_epoch(changed_before, "changed_before"))
         limit = max(1, min(limit, 50))
-        sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
-                         snippet(sec, 3, '**', '**', '…', 16), bm25(sec, 0, 3.0, 4.0, 1.0, 2.0) AS rank,
-                         files.fm, files.changed
-                  FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                  WHERE sec MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?"""
+        if q:
+            sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                             snippet(sec, 3, '**', '**', '…', 16), bm25(sec, 0, 3.0, 4.0, 1.0, 2.0) AS rank,
+                             files.fm, files.changed
+                      FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
+                      WHERE sec MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?"""
+            params = [q, *args]
+        else:                                             # no words: newest pages first
+            sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                             substr(sec.body, 1, 160), -files.changed AS rank, files.fm, files.changed
+                      FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
+                      WHERE {' AND '.join(where)} ORDER BY rank, sec.start LIMIT ?"""
+            params = args
         with self.mu:
             try:
-                rows = self.db.execute(sql, [q, *args, limit * 10 if per_file else limit * 3]).fetchall()
+                rows = self.db.execute(sql, [*params, limit * 10 if per_file else limit * 3]).fetchall()
             except sqlite3.OperationalError as e:
                 raise StoreError(f"search failed: {e}")
         scored = []
@@ -1084,7 +1145,7 @@ class Index:
         for _, r in scored:
             key = (r[0], r[1])
             if per_file and key in by_file:
-                if len(by_file[key]["also"]) < 5:
+                if q and len(by_file[key]["also"]) < 5:
                     by_file[key]["also"].append({"heading": r[2], "lines": f"{r[3]}-{r[4]}"})
                 continue
             hit = {"store": r[0], "path": r[1], "title": r[5], "heading": r[2], "lines": f"{r[3]}-{r[4]}",

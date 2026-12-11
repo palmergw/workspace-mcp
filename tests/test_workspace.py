@@ -1426,6 +1426,35 @@ def test_garden_report(tmp_path):
     assert issues == {("a.md", "stale"), ("a.md", "broken link"), ("b.md", "over budget"), ("b.md", "no title")}
 
 
+def test_garden_resolves_wikilinks(tmp_path):
+    """Wiki exports link with [[Title]] and [[Title#Heading]], resolved by title, then alias, then file name."""
+    from workspace.cli import garden
+    (tmp_path / "ops").mkdir()
+    (tmp_path / "ops/backup-runbook.md").write_text('---\ntitle: "Backups: runbook"\naliases: [Restore]\n---\n\n'
+                                                    "## Nightly job\n\nRuns at 02:00.\n")
+    (tmp_path / "index.md").write_text("# Index\n\n## Relations\n\n- [[Backups: runbook]]\n"
+                                       "- [[Backups: runbook#Nightly job]]\n- [[backup-runbook#nightly-job|nightly]]\n"
+                                       "- [[Restore]]\n- [[Backups: runbook#Weekly job]]\n- [[Nowhere]]\n")
+    issues = {(r["issue"], r["detail"]) for r in garden(tmp_path) if r["path"] == "index.md"}
+    assert issues == {("unresolved wikilink", "[[Nowhere]]"),
+                      ("wikilink to a missing heading", "[[Backups: runbook#Weekly job]] -> ops/backup-runbook.md")}
+
+
+def test_search_finds_backlinks(env):
+    svc = env["svc"]
+    push_owner_change(env, {
+        "notes/a.md": "# A\n\nDepends on the [broker](mqtt.md#status).\n",
+        "notes/sub/b.md": "# B\n\nSee [[MQTT broker]] for the port.\n",
+        "notes/c.md": "# C\n\nSee [[mqtt]] too.\n",
+        "d.md": "# D\n\nAnd [up](notes/../notes/mqtt.md).\n",
+        "notes/e.md": "# E\n\nNo links, but mentions the MQTT broker.\n"})
+    back = {h["path"] for h in svc.t_search(AGENT, "", links_to="notes/mqtt.md")}
+    assert back == {"notes/a.md", "notes/sub/b.md", "notes/c.md", "d.md"}
+    assert {h["path"] for h in svc.t_search(AGENT, "port", links_to="notes/mqtt.md")} == {"notes/sub/b.md"}
+    with pytest.raises(StoreError, match="empty query"):
+        svc.t_search(AGENT, "")
+
+
 def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
     from workspace.server import from_env
     reg = tmp_path / "reg" / "stores"

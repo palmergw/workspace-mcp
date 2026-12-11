@@ -38,6 +38,10 @@
 - **Caller files.** Direct callers can come from `callers/<name>.yaml` (`token_sha256`) in the registry, or a
   folder named by `WS_CALLERS`, reread every sync: add a file to let someone in, delete it to revoke. A bad file
   keeps the last good set and shows in `/status` and `/healthz`. The registry also takes `web_url`.
+- **Wikilinks.** `garden` resolves `[[Title]]`, `[[Title#Heading]]` and `[[Title|shown]]` by frontmatter title,
+  then alias, then file name, and reports the ones that match no page or heading. `search` takes `links_to=<path>`
+  (backlinks, from relative links and wikilinks); with no query it lists every page that links there. The index
+  rebuilds once (schema 5).
 
 ## 2.0.0 (2026-12-10)
 
