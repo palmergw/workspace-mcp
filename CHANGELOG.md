@@ -15,6 +15,9 @@
 - **Push failures say what to do.** Only a race with another writer tells the agent to re-read and redo. An
   ownership (safe.directory), permission or network failure tells it the operator must fix the service, and
   `/status` and `/healthz` show the reason.
+- **Quick start works on Docker Desktop.** The image ships a system git config that trusts repos under `/kb` and
+  `/data` (bind mounts look owned by root there, so git refused the local remote). The README creates the bare repo
+  with `--initial-branch=main`. `tests/quickstart.sh [desktop]` runs the quick start as written.
 
 ## 2.0.0 (2026-12-10)
 

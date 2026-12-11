@@ -1,0 +1,10 @@
+# System git config for the image. Trust repositories under /kb and /data, whoever owns them.
+#
+# Why: git refuses a repository owned by another user ("detected dubious ownership"). Docker Desktop shows bind
+# mounts as owned by root, so a container started with --user doesn't own a local remote mounted from the host,
+# and git refuses it. It has to be the system file: for a file:// remote, git clears GIT_CONFIG_* variables
+# before running receive-pack, so they can't carry the setting. Only the service runs git in this image, and it
+# reads only the repos it is given. Mount local remotes under /kb.
+[safe]
+	directory = /kb/*
+	directory = /data/*

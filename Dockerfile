@@ -5,6 +5,7 @@ RUN apk add --no-cache git openssh-client \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+COPY docker/gitconfig /etc/gitconfig
 COPY workspace ./workspace
 USER 65534:65534
 ENV WS_DATA=/data

@@ -82,13 +82,14 @@ Agents search it beside the workspaces but can't write to it.
 1. Make a store from the template:
 
    ```sh
-   git init -q --bare /tmp/kb/team.git
+   git init -q --bare --initial-branch=main /tmp/kb/team.git
    git clone -q /tmp/kb/team.git /tmp/kb/seed && cp -r provision/store-template/. /tmp/kb/seed/
    git -C /tmp/kb/seed add -A && git -C /tmp/kb/seed commit -qm "New store" && git -C /tmp/kb/seed push -q origin HEAD:main
    ```
 
 2. Build the image and run it as you, so it can push to the repo in your folder. Its data goes in a folder you
-   own too:
+   own too. (On Docker Desktop, bind mounts look owned by root inside the container; the image's git config
+   trusts repos under `/kb` and `/data` for that reason, so keep local remotes under `/kb`.)
 
    ```sh
    docker build -t workspace-mcp .
@@ -158,6 +159,7 @@ Full configuration, `store.yaml` and registry formats, the LiteLLM setup, monito
 ```sh
 uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests   # ~15 s
 WS_SLOW=1 ...                                                                              # + 30,000-file index test
+tests/quickstart.sh [desktop]          # the quick start as written, in Docker (desktop: mounts owned by another uid)
 ```
 
 | Path | Contents |
