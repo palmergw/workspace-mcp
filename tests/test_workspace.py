@@ -117,7 +117,7 @@ def test_edit_commits_as_caller_and_pushes(env):
     svc, ws = env["svc"], env["ws"]
     r = svc.t_edit(AGENT, "ws", "notes/traefik.md", "since 2026-11-01", "since 2026-11-02",
                    rev(ws, "notes/traefik.md"))
-    assert r["revision"] == rev(ws, "notes/traefik.md") and set(r) == {"path", "revision", "commit"}
+    assert r["revision"] == rev(ws, "notes/traefik.md") and set(r) == {"store", "path", "revision", "commit"}
     assert remote_log(env["bare"])[0].startswith("agent-test|pytest|Edit notes/traefik.md")
 
 
@@ -823,6 +823,31 @@ def test_results_link_people_to_the_page(env):
     assert svc.t_history(AGENT, "ws", limit=1)[0]["url"] == f"https://git.example/org/kb/commit/{ws.head()}"
     assert heading_anchor("Run `docker` [now](x) & then: *ok*") == "run-docker-now--then-ok"
     assert [a for _, a in heading_anchors("# A\n\n## Notes\n\n## Notes\n")] == ["a", "notes", "notes-1"]
+
+
+def test_a_pasted_link_finds_the_page(env):
+    """A person says "change this: <link>"; the agent passes the link and goes straight to that spot."""
+    svc, ws = env["svc"], env["ws"]
+    ws.web_base = "https://git.example/org/kb"
+    sec = svc.t_read(AGENT, "ws", "notes/traefik.md", heading="Certificates")
+    for link in (sec["url"], sec["url_latest"], "ws:notes/traefik.md#Certificates", "ws:notes/traefik.md#certificates"):
+        r = svc.t_read(AGENT, None, None, url=link)
+        assert (r["store"], r["path"], r["text"], r["heading"]) == ("ws", "notes/traefik.md", sec["text"], "Certificates")
+    lines = svc.t_read(AGENT, "ws", "notes/traefik.md", lines="17-18")
+    assert svc.t_read(AGENT, None, None, url=lines["url"])["text"] == lines["text"]
+    assert svc.t_read(AGENT, None, None, url="ws:notes/traefik.md#L18")["lines"] == "18-18"
+    # edit by link: the anchor narrows the match to that section
+    e = svc.t_edit(AGENT, None, None, "Renewal is", "Certificate renewal is", sec["revision"], url=sec["url"])
+    assert e["store"] == "ws" and "Certificate renewal is automatic" in ws.read_raw("notes/traefik.md")[0]
+    old = svc.t_read(AGENT, None, None, url=sec["url"])                     # the link's revision is now older
+    assert "older revision" in old["note"]
+    for bad, msg in [("https://other.example/org/kb/blob/main/notes/traefik.md", "no served store matches"),
+                     ("https://git.example/org/kb/blob/main/notes/traefik.md#nope", "no heading matching"),
+                     ("nostore:notes/x.md", "no store 'nostore'"), ("just words", "not a link")]:
+        with pytest.raises(StoreError, match=msg):
+            svc.t_read(AGENT, None, None, url=bad)
+    with pytest.raises(StoreError, match="give store and path, or url="):
+        svc.t_read(AGENT, None, None)
 
 
 # ---- store guidance: purpose, conventions and rules in the server instructions ---------------------------------

@@ -51,12 +51,14 @@ volume is only a cache that git can rebuild.
   archived stores.
 - **Links for people:** `read`, search hits and writes return `url`, a permalink to the page at that revision (at
   the section's heading, or with the lines marked), and `url_latest` on the branch; `history` and `revert` link
-  each commit. The agent pastes the link and the person reads the rendered page there.
+  each commit. The agent pastes the link and the person reads the rendered page there. The other way round,
+  `read` and `edit` take `url=`: a link a person pasted (with `#heading` or `#L40-L80`) or `store:path#Heading`.
 
 ### By people
 
 - **Browse and review in GitHub.** History, blame and diffs are ordinary git. Agents give you links to the exact
-  section or lines they mean. Proposals arrive as pull requests,
+  section or lines they mean. To ask for a change, paste a link to the spot (or `store:path#Heading`) and say
+  what to change. Proposals arrive as pull requests,
   with CODEOWNERS naming the reviewers.
 - **Undo without an MCP client:** `python -m workspace.cli runs --store S` lists recent runs, and
   `python -m workspace.cli revert --store S --run ID` undoes one.

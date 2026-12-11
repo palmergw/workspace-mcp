@@ -38,7 +38,7 @@ Rebuilt after every sync and write, so a change reaches new clients within WS_SY
 """
 from __future__ import annotations
 
-import base64, dataclasses, fcntl, json, logging, os, re, secrets, subprocess, threading, time
+import base64, dataclasses, fcntl, json, logging, os, re, secrets, subprocess, threading, time, urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -51,7 +51,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 from .auth import Auth, JwtConfig
 from .registry import GitHubApp, StoreSpec, decode_key, load_registry, parse_ws_stores
-from .store import Identity, Index, Store, StoreError, apply_edit, json_size, read_view
+from .store import Identity, Index, Store, StoreError, apply_edit, heading_anchors, json_size, read_view
 
 log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
@@ -65,7 +65,8 @@ protected folders, size class, purpose, and where its conventions and rules live
   `changed_after`/`changed_before`. With no `stores`, it searches the default ones.
 - Read: `read` a whole file, one section (heading=) or a line range (lines='40-80'). Note the revision.
 - Links: results carry `url` (that revision, at that spot) and `url_latest`. Give people the link when you point
-  them at a page, instead of pasting the page.
+  them at a page, instead of pasting the page. When a person gives you a link (or store:path#Heading), pass it
+  as `url` to read or edit: it opens the page at that section or those lines.
 - Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
   revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If the file
   changed, re-read and redo. `create` adds a file. Never write secret values; name where a secret lives instead.
@@ -477,9 +478,73 @@ class Service:
         client = (who.client or "").lower()
         return next((n for name, n in self.client_caps if name in client), self.max_chars)
 
-    def t_read(self, who, store, path, heading=None, lines=None):
+    def resolve_link(self, link: str) -> dict:
+        """A link a person pasted -> {store, path, heading?, lines?, note?}. Takes a web link to a file in a served
+        store (/blob/<branch or commit>/<path>, optionally #L40-L80, #L40 or #heading-anchor), or the short form
+        store:path#Heading (or #L40-L80)."""
+        link = link.strip().strip("<>")
+        frag = ""
+        if "#" in link:
+            link, frag = link.split("#", 1)
+        frag = urllib.parse.unquote(frag)
+        store = path = at = None
+        if "://" in link:
+            u = urllib.parse.urlsplit(link)
+            bare = f"{u.scheme}://{u.netloc}{u.path}".rstrip("/")
+            for name, st in self.stores.items():
+                web = st.web_url()
+                if web and bare.lower().startswith(web.lower() + "/blob/"):
+                    rest = bare[len(web) + 6:]
+                    branch = st.branch + "/"
+                    at, rel = ((st.branch, rest[len(branch):]) if rest.startswith(branch)
+                               else rest.split("/", 1) if "/" in rest else (rest, ""))
+                    store, path = name, urllib.parse.unquote(rel)
+                    break
+            if not store:
+                known = {n: st.web_url() for n, st in self.stores.items() if st.web_url()}
+                raise StoreError(f"no served store matches {bare!r}: a link must be to a file under one of "
+                                 f"{sorted(known.values()) or 'no web addresses (local remotes only)'}, as "
+                                 f".../blob/<branch or commit>/<path>; or use store:path#Heading")
+        else:
+            store, _, path = link.partition(":")
+            if not path:
+                raise StoreError(f"{link!r} is not a link: give a web link to a page, or store:path#Heading")
+            self.store(store)
+        out = {"store": store, "path": path}
+        s = self.store(store)
+        m = re.fullmatch(r"L(\d+)(?:-L?(\d+))?", frag)
+        if m:
+            out["lines"] = f"{m.group(1)}-{m.group(2) or m.group(1)}"
+        elif frag:
+            text, _ = s.read_raw(path)
+            want = frag.strip().lstrip("#").strip()
+            hit = [sec["heading"] for sec, a in heading_anchors(text)
+                   if a == want.lower() or sec["heading"].lower() == want.lower()]
+            if not hit:
+                raise StoreError(f"{path} has no heading matching {frag!r} (it may have been renamed): read the "
+                                 f"page without it")
+            out["heading"] = hit[0]
+        if at and at != s.branch and re.fullmatch(r"[0-9a-f]{7,40}", at):
+            then = s.git("rev-parse", "-q", "--verify", f"{at}:{path}", check=False).strip()
+            if then != s.read_raw(path)[1]:
+                out["note"] = (f"The link is to an older revision ({at[:12]}); the page has changed since, so check "
+                               f"that this is still the text the person meant.")
+        return out
+
+    def _link_args(self, link, store, path, heading, lines):
+        if not link:
+            if not (store and path):
+                raise StoreError("give store and path, or url= (a link to the page, or store:path#Heading)")
+            return store, path, heading, lines, None
+        r = self.resolve_link(link)
+        if (store and store != r["store"]) or (path and path != r["path"]):
+            raise StoreError(f"url points at {r['store']}:{r['path']}, not {store}:{path}; give one or the other")
+        return r["store"], r["path"], heading or r.get("heading"), lines or r.get("lines"), r.get("note")
+
+    def t_read(self, who, store, path, heading=None, lines=None, url=None):
         """The whole result, rules included, stays under the caller's cap, so a client that spills large tool
         results to a file still shows its model the page."""
+        store, path, heading, lines, note = self._link_args(url, store, path, heading, lines)
         s = self.store(store)
         with s.lock:
             text, rev = s.read_raw(path)
@@ -490,6 +555,10 @@ class Service:
         rel = str(s.safe(path).relative_to(s.path))
         lo, hi = (int(x) for x in out["lines"].split("-"))
         out.update(s.links(rel, head, text, (lo, hi) if (heading or lines) else None, heading))
+        if heading:
+            out["heading"] = heading
+        if note:
+            out["note"] = note
         return out
 
     def t_list(self, who, store, prefix=""):
@@ -497,7 +566,12 @@ class Service:
         return self.index.listing(store, prefix)
 
     def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
-               propose=False):
+               propose=False, url=None):
+        if url:
+            if edits:
+                raise StoreError("url= sets one scope; with edits=[...], give store and path and a heading or lines "
+                                 "inside each edit")
+            store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
         s = self.store(store)
         if edits and (old is not None or new is not None):
             raise StoreError("give old and new, or edits=[...], not both")
@@ -519,7 +593,7 @@ class Service:
                                          + (" Nothing was saved." if len(edits) > 1 else "")) from None
                 return text
             return self.with_rules(who, [s.name], s.propose(who, path, change, revision, f"Edit {path}"))
-        r = s.edit(who, path, edits, revision)
+        r = {"store": s.name, **s.edit(who, path, edits, revision)}
         self.after_write(s)
         return self.with_rules(who, [s.name], r)
 
@@ -607,6 +681,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
             log.exception("tool %s failed", tool)
             raise ToolError(f"internal error in {tool}; the service log has details") from None
         finally:
+            if isinstance(r, dict):                   # a call by url= names its page only in the result
+                store, path = store or r.get("store"), path or r.get("path")
             ok = "error" if err else "ok"
             svc.calls[(tool, ok)] = svc.calls.get((tool, ok), 0) + 1
             rec = {"event": "tool", "tool": tool, "ok": not err, "ms": int((time.monotonic() - t0) * 1000),
@@ -640,12 +716,14 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         changed_before, key="hits", names=stores)
 
     @mcp.tool()
-    def read(ctx: Context, store: str, path: str, heading: str | None = None, lines: str | None = None) -> dict:
+    def read(ctx: Context, store: str | None = None, path: str | None = None, heading: str | None = None,
+             lines: str | None = None, url: str | None = None, ref: str | None = None) -> dict:
         """Read a file with line numbers: whole, one section (heading='Runbooks', includes its sub-sections), a
         line range (lines='40-80', '120-' to the end, '-15' the first 15, or '82' for one line), or both (the
-        lines within that section). Returns the revision to pass to edit or delete, and `url` / `url_latest`:
+        lines within that section). Instead of store and path, url= takes a link a person pasted (to a page in a
+        served store, with #L40-L80 or #heading) or the short form store:path#Heading; ref= is the same. Returns the revision to pass to edit or delete, and `url` / `url_latest`:
         links a person can open at that spot."""
-        return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, store=store, path=path)
+        return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, url or ref, store=store, path=path)
 
     @mcp.tool(name="list")
     def list_files(ctx: Context, store: str, prefix: str = "") -> dict:
@@ -653,10 +731,12 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         return run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None, key="files")
 
     @mcp.tool()
-    def edit(ctx: Context, store: str, path: str, revision: str, old: str | None = None, new: str | None = None,
+    def edit(ctx: Context, revision: str, store: str | None = None, path: str | None = None,
+             old: str | None = None, new: str | None = None,
              heading: str | None = None, lines: str | None = None, edits: list[Replacement] | None = None,
              run: str | None = None, old_string: str | None = None, new_string: str | None = None,
-             old_text: str | None = None, new_text: str | None = None, propose: bool = False) -> dict:
+             old_text: str | None = None, new_text: str | None = None, propose: bool = False,
+             url: str | None = None, ref: str | None = None) -> dict:
         """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
         give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
         read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
@@ -665,10 +745,11 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's
-        owners (the only way to change a protected page) and return its link."""
+        owners (the only way to change a protected page) and return its link. url= (or ref=): a link a person
+        pasted, instead of store and path; its #heading or #L40-L80 narrows the match."""
         return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
-                        _first(new, new_string, new_text), revision, heading, lines, edits, propose, label=run,
-                        store=store, path=path)
+                        _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
+                        label=run, store=store, path=path)
 
     @mcp.tool()
     def create(ctx: Context, store: str, path: str, content: str, run: str | None = None,

@@ -22,6 +22,9 @@
   section's heading or with the lines marked) and `url_latest` (on the branch); `history`, `revert` and `delete`
   link the commit. The web address comes from an https or ssh remote, or the registry's `web_url`; a local
   remote has none.
+- **Pasted links:** `read` and `edit` take `url=` (or `ref=`) instead of store and path: a web link to a page in a
+  served store, with `#L40-L80` or `#heading`, or `store:path#Heading`. A link to an older revision comes with a
+  note to check the text.
 
 ## 2.0.0 (2026-12-10)
 
