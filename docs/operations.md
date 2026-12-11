@@ -157,7 +157,10 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
   - `/livez`: the process can start git. Use it for Docker's health check.
   - `/healthz`: every store had a good sync within `WS_HEALTH_MAX_AGE`, no store's last push failed, and the
     registry loaded. Use it for monitoring.
-  - `/status`: JSON per store.
+  - `/status`: JSON per store. `push_reason` says why the last push failed, while it is failing: `ownership`
+    (git's safe.directory check; see the quick start's note on bind mounts), `permission` (credentials, write
+    access or a branch rule), `network`, or `other`. A race with another writer is not a failure: the agent is
+    told to re-read and redo, and `/metrics` counts it. For every other reason the agent is told not to retry.
   - `/metrics`: Prometheus metrics: up, sync age, failing pushes, push races, files, tool calls by result,
     instruction size.
   - Alert on `workspace_up == 0` or `workspace_store_sync_age_seconds > 300`.

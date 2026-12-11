@@ -187,6 +187,34 @@ def find_secrets(new: str, old: str = "", extra: list[tuple[str, re.Pattern]] | 
     return kinds
 
 
+# ---- push failures ----------------------------------------------------------------------------------------------
+# Only a race is worth retrying. Every other failure needs the operator, so the agent is told not to retry.
+
+PUSH_FAILURES = [
+    ("race", re.compile(r"fetch first|non-fast-forward|stale info|cannot lock ref|failed to update ref", re.I),
+     "another writer changed the store first"),
+    ("ownership", re.compile(r"dubious ownership|safe\.directory", re.I),
+     "git refuses the repository because another user owns it (safe.directory)"),
+    ("permission", re.compile(r"permission denied|permission to .* denied|access denied|authentication failed|"
+                              r"could not read username|invalid username or password|\b40[13]\b|"
+                              r"protected branch|GH0\d\d|ruleset|hook declined|not allowed to push|denied", re.I),
+     "the remote refused the push: credentials, write access, or a branch rule"),
+    ("network", re.compile(r"could not resolve|connection refused|connection reset|timed out|network is unreachable|"
+                           r"failed to connect|unable to access|no route to host|early eof|"
+                           r"remote end hung up|could not read from remote", re.I),
+     "the remote can't be reached"),
+]
+
+
+def push_failure(stderr: str) -> tuple[str, str]:
+    """(reason, what it means) for git push's error output; reason is race, ownership, permission, network or
+    other."""
+    for reason, rx, meaning in PUSH_FAILURES:
+        if rx.search(stderr or ""):
+            return reason, meaning
+    return "other", "git push failed"
+
+
 # ---- stores -----------------------------------------------------------------------------------------------------
 
 def _manifest_defaults(m) -> dict:
@@ -377,15 +405,22 @@ class Store:
                                capture_output=True, text=True, env=self._env())
             if r.returncode:
                 log.warning("push %s failed: %s", self.name, r.stderr.strip()[-400:])
-                if re.search(r"fetch first|non-fast-forward|stale info|cannot lock ref", r.stderr):
-                    self.health["push_races"] = self.health.get("push_races", 0) + 1   # another writer won: benign
-                else:                                                                # denied, ruleset, outage
-                    self.health.update(push_failed=time.time(), push_error=r.stderr.strip()[-200:])
                 self.git("reset", "-q", "--hard", f"origin/{self.branch}")
-                raise StoreError("push refused (the remote moved, or no write access); nothing was saved. "
-                                 "Re-read the file and try again.")
+                raise self.push_error(r.stderr)
             self.health["push_ok"] = time.time()
         return commit
+
+    def push_error(self, stderr: str, what: str = "nothing was saved") -> StoreError:
+        """Record a failed push and say what the agent should do: re-read and redo after a race; otherwise stop,
+        because retrying can't help until the operator fixes the service."""
+        reason, meaning = push_failure(stderr)
+        if reason == "race":
+            self.health["push_races"] = self.health.get("push_races", 0) + 1        # another writer won: benign
+            return StoreError(f"push refused: {meaning}; {what}. Re-read the file and redo the change.")
+        self.health.update(push_failed=time.time(), push_reason=reason, push_error=stderr.strip()[-200:])
+        return StoreError(f"the service can't write to store {self.name}: {meaning} ({reason}); {what}. Retrying "
+                          f"won't help. Tell the user that the service's operator must fix it (its /status shows "
+                          f"the reason).")
 
     def _blob_at(self, commit: str, rel: str) -> str:
         return self.git("rev-parse", "-q", "--verify", f"{commit}:{rel}", check=False).strip()
@@ -539,8 +574,7 @@ class Store:
                                     f"{commit}:refs/heads/{branch}"], capture_output=True, text=True, env=self._env())
                 if r.returncode:
                     log.warning("proposal push %s failed: %s", self.name, r.stderr.strip()[-400:])
-                    raise StoreError(f"could not push the proposal branch {branch}; nothing was saved. Read the "
-                                     f"file again and retry. ({r.stderr.strip()[-160:]})")
+                    raise self.push_error(r.stderr, f"the proposal branch {branch} was not saved")
             else:
                 self.git("update-ref", f"refs/heads/{branch}", commit)
         out = {"proposed": True, "applied": False, "path": rel, "branch": branch, "commit": commit[:12],

@@ -12,6 +12,9 @@
 - **Secret scan:** connection-string passwords (ADO.NET, ODBC, libpq keyword DSNs) of 6+ characters are refused
   when the line also names a server or host; placeholders such as `<from vault>` and `${DB_PWD}` are not. A store
   can add its own patterns: `secret_scan: {patterns: [...]}`.
+- **Push failures say what to do.** Only a race with another writer tells the agent to re-read and redo. An
+  ownership (safe.directory), permission or network failure tells it the operator must fix the service, and
+  `/status` and `/healthz` show the reason.
 
 ## 2.0.0 (2026-12-10)
 

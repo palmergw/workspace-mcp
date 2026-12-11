@@ -446,6 +446,59 @@ def test_store_secret_patterns(env):
     svc.t_create(AGENT, "ws", "notes/fine.md", "# Fine\n\nlicence ACME-1234\n")   # the bad pattern is skipped
 
 
+@pytest.mark.parametrize("stderr,reason", [
+    ("! [rejected] HEAD -> main (fetch first)\nerror: failed to push some refs", "race"),
+    ("! [rejected] HEAD -> main (non-fast-forward)", "race"),
+    ("fatal: detected dubious ownership in repository at '/kb/team.git'\nTo add an exception for this directory, "
+     "call:\n\tgit config --global --add safe.directory /kb/team.git\nfatal: Could not read from remote repository.",
+     "ownership"),
+    ("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.", "permission"),
+    ("remote: Permission to org/kb.git denied to app.\nfatal: unable to access 'https://github.com/org/kb.git/': "
+     "The requested URL returned error: 403", "permission"),
+    ("remote: error: GH013: Repository rule violations found for refs/heads/main.", "permission"),
+    ("! [remote rejected] HEAD -> main (pre-receive hook declined)", "permission"),
+    ("fatal: unable to access 'https://git.example/kb.git/': Could not resolve host: git.example", "network"),
+    ("ssh: connect to host github.com port 22: Connection timed out", "network"),
+    ("error: something unexpected", "other"),
+])
+def test_push_failures_are_sorted(stderr, reason):
+    from workspace.store import push_failure
+    assert push_failure(stderr)[0] == reason
+
+
+def test_push_failures_tell_the_agent_whether_to_retry(env):
+    """Only a race is worth retrying; anything else is the operator's to fix, and /healthz says so."""
+    svc, ws, bare = env["svc"], env["ws"], env["bare"]
+    # race: another writer pushes between the service's pull and its push
+    real_pull = ws.pull
+    sh("git", "pull", "-q", "origin", "main", cwd=env["seed"])
+    (env["seed"] / "notes/other.md").write_text("# Other\n")
+    commit_all(env["seed"]); sh("git", "push", "-q", "origin", "main", cwd=env["seed"])
+    ws.pull = lambda: False
+    with pytest.raises(StoreError, match=r"another writer changed the store first.*Re-read the file and redo"):
+        svc.t_create(AGENT, "ws", "notes/a.md", "# A\n")
+    ws.pull = real_pull
+    assert svc.health()[0] and ws.health["push_races"] == 1
+    # permission: the remote refuses (a server-side hook stands in for a branch rule)
+    hook = bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'branch is protected' >&2\nexit 1\n"); hook.chmod(0o755)
+    with pytest.raises(StoreError, match=r"can't write to store ws: the remote refused.*\(permission\).*Retrying "
+                                         r"won't help"):
+        svc.t_create(AGENT, "ws", "notes/b.md", "# B\n")
+    ok, problems = svc.health()
+    assert not ok and "ws: last push failed, permission" in problems[0]
+    assert svc.status()["stores"]["ws"]["push_reason"] == "permission"
+    hook.unlink()
+    # network: fetch works, push can't connect
+    sh("git", "remote", "set-url", "--push", "origin", f"http://127.0.0.1:{free_port()}/kb.git", cwd=ws.path)
+    with pytest.raises(StoreError, match=r"the remote can't be reached \(network\)"):
+        svc.t_create(AGENT, "ws", "notes/c.md", "# C\n")
+    assert svc.status()["stores"]["ws"]["push_reason"] == "network"
+    sh("git", "config", "--unset", "remote.origin.pushurl", cwd=ws.path)
+    svc.t_create(AGENT, "ws", "notes/d.md", "# D\n")
+    assert svc.health()[0] and svc.status()["stores"]["ws"]["push_reason"] is None
+
+
 def test_size_budget_warning(env):
     svc, ws = env["svc"], env["ws"]
     push_owner_change(env, {"store.yaml": WS_YAML + "page_budget_kb: 1\n"})
@@ -1138,7 +1191,7 @@ def test_health_status_and_metrics(env):
     assert r.status_code == 503 and "ws: no good sync for" in r.text
     assert httpx.get(f"{base}/livez").status_code == 200              # the process itself is fine
     ws.health.update(sync_ok=time.time(), push_failed=time.time(), push_error="denied")
-    assert "ws: last push failed (denied)" in httpx.get(f"{base}/healthz").text
+    assert "ws: last push failed, other (denied)" in httpx.get(f"{base}/healthz").text
     m = httpx.get(f"{base}/metrics").text
     assert "workspace_up 0" in m and 'workspace_store_push_failing{store="ws"} 1' in m
     server.should_exit = True

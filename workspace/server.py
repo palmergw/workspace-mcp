@@ -350,7 +350,8 @@ class Service:
                 problems.append(f"{s.name}: no good sync for {int(now - ok) if ok else 'ever'}"
                                 f"{'s' if ok else ''} ({s.health.get('sync_error') or 'not run'})")
             if s.health.get("push_failed", 0) > s.health.get("push_ok", 0):
-                problems.append(f"{s.name}: last push failed ({s.health.get('push_error', '')})")
+                problems.append(f"{s.name}: last push failed, {s.health.get('push_reason', 'other')} "
+                                f"({s.health.get('push_error', '')})")
         if self.registry and now - self.registry_health.get("ok", 0) > self.health_max_age:
             problems.append(f"registry: not loaded ({self.registry_health.get('error') or 'not run'})")
         return not problems, problems
@@ -369,7 +370,8 @@ class Service:
                 "sync_age_s": int(now - h["sync_ok"]) if h.get("sync_ok") else None,
                 "sync_error": h.get("sync_error") or None,
                 "push_age_s": int(now - h["push_ok"]) if h.get("push_ok") else None,
-                "push_failed": bool(h.get("push_failed", 0) > h.get("push_ok", 0))}
+                "push_failed": bool(h.get("push_failed", 0) > h.get("push_ok", 0)),
+                "push_reason": h.get("push_reason") if h.get("push_failed", 0) > h.get("push_ok", 0) else None}
         if self.registry:
             out["registry"] = {"age_s": int(now - self.registry_health["ok"]) if self.registry_health.get("ok")
                                else None, "error": self.registry_health.get("error") or None}
