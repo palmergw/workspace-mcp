@@ -42,6 +42,9 @@
   then alias, then file name, and reports the ones that match no page or heading. `search` takes `links_to=<path>`
   (backlinks, from relative links and wikilinks); with no query it lists every page that links there. The index
   rebuilds once (schema 5).
+- **Importer.** `cli import <zip|dir> --store S [--into F] [--map a=b] [--drop x,y] [--dry-run]` brings in a markdown
+  wiki export as one run: dates as `YYYY-MM-DD`, folder pages to `<folder>/index.md`, unrendered block syntax
+  listed and kept, likely secrets reported and held back, zip paths checked to stay inside the import.
 
 ## 2.0.0 (2026-12-10)
 

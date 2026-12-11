@@ -1455,6 +1455,62 @@ def test_search_finds_backlinks(env):
         svc.t_search(AGENT, "")
 
 
+def wiki_export(root):
+    """A small markdown-with-frontmatter export, as an Obsidian vault or a wiki's export.zip looks."""
+    (root / "Projects").mkdir(parents=True)
+    (root / "Projects.md").write_text("---\nid: 17\nslug: projects\ntitle: Projects\n"
+                                      "last_verified: 2026-03-04T10:20:00Z\n---\n\n# Projects\n\nAll of them.\n")
+    (root / "Projects/Billing.md").write_text("---\ntitle: Billing\nupdated: 2026/1/9\npermalink: /b\n---\n\n"
+                                              "::: warning\nOld system.\n:::\n\nSee [[Projects]] and "
+                                              "{{embed page=42}}.\n")
+    (root / "Projects/creds.md").write_text("# Creds\n\nServer=sql01;Database=x;User Id=svc;Password=" +
+                                            "Hunter2Hunter2!;\n")
+    (root / "Projects/diagram.png").write_bytes(b"\x89PNG")
+    (root / ".obsidian").mkdir()
+    (root / ".obsidian/app.json").write_text("{}")
+
+
+def test_import_a_wiki_export_as_one_run(env, tmp_path, monkeypatch, capsys):
+    import zipfile
+    from workspace import cli
+    svc, ws = env["svc"], env["ws"]
+    src = tmp_path / "export"
+    wiki_export(src)
+    zpath = tmp_path / "export.zip"
+    with zipfile.ZipFile(zpath, "w") as z:
+        for f in src.rglob("*"):
+            z.write(f, f.relative_to(src).as_posix())
+    server, base = serve(svc)
+    monkeypatch.setenv("WS_URL", base + "/mcp")
+    monkeypatch.setenv("WS_TOKEN", "tok-owner")
+    args = ["import", str(zpath), "--store", "ws", "--into", "wiki", "--map", "last_verified=verified",
+            "--drop", "id,slug,permalink"]
+    cli.main(args + ["--dry-run"])
+    out = capsys.readouterr().out
+    assert "folder page   Projects.md -> Projects/index.md" in out
+    assert "Projects/Billing.md: ':::' block (first at line 6)" in out and "{{macro}}" in out
+    assert "NOT IMPORTED  Projects/creds.md: looks like it holds a secret (connection string password)" in out
+    assert "skipped       Projects/diagram.png: not markdown" in out and ".obsidian" not in out
+    assert "2 page(s) to import into ws/wiki, 1 held back for secrets, 1 skipped" in out
+    assert not (ws.path / "wiki").exists()                                    # a dry run writes nothing
+    cli.main(args + ["--yes"])
+    out = capsys.readouterr().out
+    run = re.search(r"as run (import-\d+~[0-9a-f]{6})", out).group(1)
+    index = ws.read_raw("wiki/Projects/index.md")[0]
+    assert index.startswith("---\ntitle: Projects\nverified: '2026-03-04'\n---\n") and "slug" not in index
+    billing = ws.read_raw("wiki/Projects/Billing.md")[0]
+    assert "updated: '2026-01-09'" in billing and "permalink" not in billing and "::: warning" in billing
+    assert {c["run"] for c in svc.t_history(OWNER, "ws", limit=2)} == {run}
+    cli.main(["revert", "--store", "ws", "--run", run, "--yes"])               # undone as a unit
+    assert not (ws.path / "wiki").exists()
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("../evil.md", "# Evil\n")
+    with pytest.raises(SystemExit, match="outside the import folder"):
+        cli.main(["import", str(bad), "--store", "ws", "--dry-run"])
+    server.should_exit = True
+
+
 def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
     from workspace.server import from_env
     reg = tmp_path / "reg" / "stores"

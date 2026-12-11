@@ -71,6 +71,11 @@ volume is only a cache that git can rebuild.
   `python -m workspace.cli revert --store S --run ID` undoes one.
 - **Garden:** `python -m workspace.cli garden <clone>` lists pages over the size budget, stale `verified` dates,
   missing titles, broken links, and `[[wikilinks]]` that match no page title, alias or file name.
+- **Move an existing wiki in:** `python -m workspace.cli import export.zip --store S --into wiki --map
+  last_verified=verified --drop id,slug,permalink --dry-run` reports what it would do: folder pages it moves to
+  `<folder>/index.md`, block syntax the store won't render (`:::` blocks, `{{macros}}`, embeds), files it skips,
+  and pages it holds back because they look like they hold a secret. Without `--dry-run` it creates the pages as
+  one run (`revert --run` undoes the import), with frontmatter dates as `YYYY-MM-DD`. Then run `garden`.
 - **Owners change protected pages by merging a pull request.** That covers `store.yaml`, `handbook/` and the rules
   pages.
 

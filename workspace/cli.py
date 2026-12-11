@@ -7,8 +7,9 @@
   python -m workspace.cli check   [--store S] [--write [--folder _checks]]     after a deploy: exit 0 if all pass
                                   [--stdio "python -m workspace.server --stdio --store me=URL"]
   python -m workspace.cli reviews --store S [--done KEY]                     what agents asked people to look at
+  python -m workspace.cli import  EXPORT --store S [--into FOLDER] [--map a=b,...] [--drop x,y] [--dry-run] [--yes]
 
-runs/history/revert/reviews talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
+runs/history/revert/reviews/import talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
 WS_TOKEN (your gateway credential, or a direct token at home). revert lists what it will undo and asks first.
 check tests a running service as you: health, auth, tools, a read and a search; with --write it also creates,
 edits and reverts a page under --folder (two commits, no file left). With --stdio it starts that command and checks
@@ -24,7 +25,8 @@ from pathlib import Path
 from .store import WIKILINK, heading_anchors, parse_frontmatter
 
 
-def call(tool: str, args: dict) -> dict:
+def with_client(fn):
+    """Run async fn(client) in one MCP session with the service at WS_URL, as WS_TOKEN."""
     import httpx2 as httpx
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
@@ -38,12 +40,18 @@ def call(tool: str, args: dict) -> dict:
         http = httpx.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=60)
         async with Client(streamable_http_client(url, http_client=http),
                           client_info=Implementation(name="workspace-cli", version="1")) as c:
-            r = await c.call_tool(tool, args)
-            text = r.content[0].text
-            if r.is_error:
-                sys.exit(f"{tool}: {text}")
-            return json.loads(text)
+            return await fn(c)
     return asyncio.run(go())
+
+
+def call(tool: str, args: dict) -> dict:
+    async def one(c):
+        r = await c.call_tool(tool, args)
+        text = r.content[0].text
+        if r.is_error:
+            sys.exit(f"{tool}: {text}")
+        return json.loads(text)
+    return with_client(one)
 
 
 def cmd_runs(a):
@@ -206,6 +214,134 @@ def cmd_check(a):
     sys.exit(1 if fails else 0)
 
 
+# ---- import --------------------------------------------------------------------------------------------------
+
+UNKNOWN_SYNTAX = [("':::' block", re.compile(r"^\s*:::+\s*[\w-]")), ("{{macro}}", re.compile(r"\{\{[^}]+\}\}")),
+                  ("![[embed]]", re.compile(r"!\[\[[^\]]+\]\]")), ("{% tag %}", re.compile(r"\{%.*?%\}")),
+                  ("<iframe>", re.compile(r"<iframe\b", re.I)), ("dataview query", re.compile(r"^```dataview"))]
+DATE_LIKE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?")
+
+
+def _date(v):
+    """A date, datetime or ISO-ish date string -> 'YYYY-MM-DD'; anything else unchanged."""
+    import datetime
+    if isinstance(v, (datetime.date, datetime.datetime)):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, str):
+        m = DATE_LIKE.fullmatch(v.strip())
+        if m:
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return v
+
+
+def prepare_import(root: Path, rename: dict[str, str], drop: set[str], into: str = "") -> dict:
+    """Plan an import from a folder of markdown with frontmatter: what to create (path -> content), and what to
+    report: files skipped (not markdown, or holding what looks like a secret), syntax this store doesn't render,
+    folder pages moved to <folder>/index.md."""
+    import yaml
+    from .store import FRONTMATTER, find_secrets
+    plan = {"pages": {}, "skipped": [], "secrets": [], "syntax": [], "moved": []}
+    files = sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+                   and not any(part.startswith(".") for part in p.relative_to(root).parts))
+    for f in files:
+        rel = f.relative_to(root).as_posix()
+        if f.suffix.lower() != ".md":
+            plan["skipped"].append({"path": rel, "why": "not markdown"})
+            continue
+        target = rel
+        if f.with_suffix("").is_dir() and not (f.with_suffix("") / "index.md").exists():
+            target = rel[:-3] + "/index.md"                     # a folder's own page
+            plan["moved"].append({"from": rel, "to": target})
+        text = f.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        m = FRONTMATTER.match(text)
+        if m:
+            try:
+                fm = yaml.safe_load(m.group(1))
+            except yaml.YAMLError as e:
+                plan["skipped"].append({"path": rel, "why": f"frontmatter is not valid YAML ({str(e).splitlines()[0]})"})
+                continue
+            if isinstance(fm, dict):
+                fm = {rename.get(k, k): _date(v) for k, v in fm.items() if k not in drop}
+                body = text[m.end():]
+                text = ("---\n" + yaml.safe_dump(fm, sort_keys=False, allow_unicode=True, width=1000) + "---\n"
+                        if fm else "") + body
+        kinds = find_secrets(text)
+        if kinds:
+            plan["secrets"].append({"path": rel, "kinds": kinds})
+            continue
+        found = {}
+        for n, line in enumerate(text.split("\n"), 1):
+            for name, rx in UNKNOWN_SYNTAX:
+                if rx.search(line):
+                    found.setdefault(name, n)
+        for name, line in found.items():
+            plan["syntax"].append({"path": rel, "syntax": name, "first_line": line})
+        plan["pages"][(into.strip("/") + "/" if into.strip("/") else "") + target] = text if text.endswith("\n") \
+            else text + "\n"
+    return plan
+
+
+def _unpack(src: Path, dest: Path) -> Path:
+    """A zip export, unpacked with every name checked to stay inside dest; or a folder as is."""
+    import zipfile
+    if src.is_dir():
+        return src
+    with zipfile.ZipFile(src) as z:
+        for info in z.infolist():
+            out = (dest / info.filename).resolve()
+            if not str(out).startswith(str(dest.resolve()) + os.sep) and out != dest.resolve():
+                sys.exit(f"refusing {src}: {info.filename!r} would land outside the import folder")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue                                  # a symlink: never followed or imported
+            if info.is_dir():
+                out.mkdir(parents=True, exist_ok=True)
+            else:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(z.read(info))
+    return dest
+
+
+def cmd_import(a):
+    import tempfile
+    rename = dict(kv.split("=", 1) for kv in filter(None, (a.map or "").split(",")))
+    drop = set(filter(None, (a.drop or "").split(",")))
+    with tempfile.TemporaryDirectory(prefix="ws-import-") as tmp:
+        plan = prepare_import(_unpack(Path(a.export), Path(tmp)), rename, drop, a.into or "")
+    for m in plan["moved"]:
+        print(f"folder page   {m['from']} -> {m['to']} (relative links to it need updating; garden lists them)")
+    for x in plan["syntax"]:
+        print(f"not rendered  {x['path']}: {x['syntax']} (first at line {x['first_line']}), kept as is")
+    for x in plan["skipped"]:
+        print(f"skipped       {x['path']}: {x['why']}")
+    for x in plan["secrets"]:
+        print(f"NOT IMPORTED  {x['path']}: looks like it holds a secret ({', '.join(x['kinds'])}); remove it and "
+              f"import the page again")
+    print(f"\n{len(plan['pages'])} page(s) to import into {a.store}"
+          + (f"/{a.into.strip('/')}" if a.into else "") + f", {len(plan['secrets'])} held back for secrets, "
+          f"{len(plan['skipped'])} skipped")
+    if a.dry_run or not plan["pages"]:
+        return
+    if not a.yes and input("Import these as one run? [y/N] ").strip().lower() != "y":
+        sys.exit("not imported")
+    run, done, failed = f"import-{time.strftime('%Y%m%d')}", 0, []
+
+    async def go(c):
+        nonlocal run, done
+        for path, content in plan["pages"].items():
+            r = await c.call_tool("create", {"store": a.store, "path": path, "content": content, "run": run})
+            if r.is_error:
+                failed.append((path, r.content[0].text))
+                continue
+            run, done = json.loads(r.content[0].text).get("run", run), done + 1
+    with_client(go)
+    for path, err in failed:
+        print(f"failed        {path}: {err}")
+    print(f"imported {done} page(s) as run {run}" + (f"; {len(failed)} failed" if failed else "") +
+          f". Undo it all: revert --store {a.store} --run {run}")
+    if failed:
+        sys.exit(1)
+
+
 LINK = re.compile(r"\]\(([^)#\s]+\.md)(?:#[^)]*)?\)")
 
 
@@ -292,6 +428,12 @@ def main(argv=None):
     p = sub.add_parser("garden"); p.add_argument("clone"); p.add_argument("--budget-kb", type=float, default=20)
     p.add_argument("--stale-days", type=int, default=120); p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_garden)
+    p = sub.add_parser("import"); p.add_argument("export", help="a .zip export or a folder of markdown")
+    p.add_argument("--store", required=True); p.add_argument("--into", help="folder in the store to import under")
+    p.add_argument("--map", help="rename frontmatter fields: old=new,...")
+    p.add_argument("--drop", help="frontmatter fields to drop: a,b,...")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_import)
     p = sub.add_parser("reviews"); p.add_argument("--store", required=True); p.add_argument("--done")
     p.set_defaults(fn=cmd_reviews)
     p = sub.add_parser("check"); p.add_argument("--store"); p.add_argument("--write", action="store_true")
