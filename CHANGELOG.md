@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 (2026-12-12)
 
 - **Searches run at once.** Every search ran under the index's one lock on one SQLite connection, so searches
   from several agents queued: with 8 at once, each took about 10 times as long. Searches now run in their own
