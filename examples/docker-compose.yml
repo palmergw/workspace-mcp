@@ -2,7 +2,7 @@
 # hardening as it is. The volume is a cache (clones + search index): git is the source of truth.
 services:
   workspace-mcp:
-    image: ghcr.io/palmergw/workspace-mcp:2.1.0     # pin a digest in production: ...@sha256:<digest>
+    image: ghcr.io/palmergw/workspace-mcp:2.1.1     # pin a digest in production: ...@sha256:<digest>
     container_name: workspace-mcp
     restart: unless-stopped
     init: true               # reap git's helper processes; without it they pile up until nothing can fork

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.1 (2026-12-11)
 
 - **Windows line endings:** the service's clones no longer convert line endings (`core.autocrlf=false`,
   existing clones rewritten), and it writes pages byte for byte. On Windows a page it wrote was saved with CRLF,
