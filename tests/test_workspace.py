@@ -12,7 +12,7 @@ import uvicorn
 
 from workspace.auth import Auth
 from workspace.server import BASE_INSTRUCTIONS, Service, asgi, build_mcp
-from workspace.store import Identity, Index, Store, StoreError, blob_hash, find_secrets, read_view, sections
+from workspace.store import Identity, Index, Store, StoreError, as_written, blob_hash, find_secrets, read_view, sections
 
 WINDOWS = sys.platform == "win32"
 needs_symlinks = pytest.mark.skipif(WINDOWS, reason="creating symlinks needs Developer Mode or admin on Windows")
@@ -1204,6 +1204,88 @@ def test_crlf_pages_keep_their_frontmatter_and_bytes(env):
                           capture_output=True, check=True).stdout
     assert blob.endswith(b"line two\r\nline 3\r\n") and blob.count(b"\n") == blob.count(b"\r\n")
     assert p["revision"] == blob_hash(blob)
+
+
+def _seed_pages(env, pages: dict[str, str]):
+    seed = env["seed"]
+    for rel, text in pages.items():
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_text(text)
+    commit_all(seed, "pages"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
+    env["svc"].sync_all()
+
+
+def test_search_ranks_the_page_with_every_word_above_pages_repeating_some(env):
+    """Pages that repeat two of the query's words (in title, headings and body) don't bury the one page that
+    has all of them once, spread over its title and different sections."""
+    pages = {f"epics/e{i}.md": f"# Billing portal epic {i}\n\n## Billing portal scope\n\n"
+             + "billing portal " * 8 + ("the export failed once. " if i % 2 else "a remittance file. ")
+             + "\n\n## Billing portal plan\n\nMore billing portal work.\n" for i in range(12)}
+    pages["stories/answer.md"] = ("# Statement download for the billing portal\n\n## Steps\n\nOpen a remittance "
+                                  "batch.\n\n## Result\n\nThe download failed.\n")
+    _seed_pages(env, pages)
+    svc = env["svc"]
+    for q in ("billing portal remittance failed", '"billing portal" remittance failed'):
+        top = svc.t_search(AGENT, q)
+        assert top[0]["path"] == "stories/answer.md", (q, [h["path"] for h in top])
+        assert [h["path"] for h in svc.t_search(AGENT, q, limit=3)] == [h["path"] for h in top[:3]]  # limit-proof
+    hits = svc.t_search(AGENT, "billing portal remittance failed")
+    assert set(hits[0]["matched"]) == {"billing", "portal", "remittance", "failed"} and "missing" not in hits[0]
+    assert any(set(h.get("missing", [])) & {"remittance", "failed"} for h in hits[1:])     # says what a hit lacks
+    q = svc.t_search(AGENT, "how do I fix the billing portal remittance that failed")[0]   # a question
+    assert q["path"] == "stories/answer.md" and set(q["matched"]) == {"billing", "portal", "remittance", "failed"}
+    assert hits[0]["heading"] == "Statement download for the billing portal"   # the section with most words
+    assert {a["heading"] for a in hits[0]["also"]} == {"Steps", "Result"}
+
+
+def test_search_prefers_a_word_as_written_over_one_sharing_its_stem(env):
+    """Porter stems 'general' and 'generated' alike; pages that only have 'general' rank below the page that says
+    'generated', at any limit."""
+    pages = {f"ledger/g{i}.md": f"# General ledger reports {i}\n\n## General\n\n" + "general ledger reports " * 5
+             + "\n" for i in range(12)}
+    pages["reports/empty.md"] = "# Scheduled jobs\n\n## Output\n\nThe nightly reports were generated empty.\n"
+    _seed_pages(env, pages)
+    svc = env["svc"]
+    for limit in (1, 5, 10):
+        assert svc.t_search(AGENT, "generated reports", limit=limit)[0]["path"] == "reports/empty.md"
+    assert (as_written("generated") and '"general"' not in as_written("generated")
+            and '"generates"' in as_written("generated"))
+    assert '"universal"' not in as_written("universe") and '"contact"' in as_written("contacts")
+    assert as_written("apps-1") is None and as_written("ddns.py") is None
+
+
+def test_search_in_a_large_store_leaves_common_words_out(env, monkeypatch):
+    """Over Index.LARGE sections, a word in most sections neither ranks nor costs a pass; a query of nothing
+    else still finds pages, by bm25. A quoted stop word counts."""
+    monkeypatch.setattr(Index, "LARGE", 0)
+    pages = {f"parts/w{i}.md": f"# Widget {i}\n\nA widget part.\n" for i in range(30)}
+    pages["parts/sprocket.md"] = "# Sprocket\n\nThe widget sprocket fits the frame.\n"
+    _seed_pages(env, pages)
+    svc = env["svc"]
+    hit = svc.t_search(AGENT, "widget sprocket")[0]
+    assert hit["path"] == "parts/sprocket.md" and hit["matched"] == ["sprocket"]
+    only = svc.t_search(AGENT, "widget")
+    assert len(only) == 10 and "matched" not in only[0]
+    assert svc.t_search(AGENT, 'sprocket "the"')[0]["matched"] == ["sprocket", "the"]
+
+
+def test_search_or_alternatives_and_the_unstemmed_index_follow_changes(env):
+    """`a OR b` is one slot that either word fills; the as-written index follows edits and deletes."""
+    pages = {"notes/us.md": "# Color palette\n\nThe color palette for charts.\n",
+             "notes/uk.md": "# Colour palette\n\nThe colour palette for charts.\n",
+             **{f"notes/p{i}.md": f"# Palette {i}\n\n" + "palette " * 9 + "\n" for i in range(6)}}
+    _seed_pages(env, pages)
+    svc, idx = env["svc"], env["svc"].index
+    hits = svc.t_search(AGENT, "colour OR color palette")
+    assert {h["path"] for h in hits[:2]} == {"notes/us.md", "notes/uk.md"}
+    assert hits[0]["matched"] == ["colour OR color", "palette"]
+    written = lambda w: idx.db.execute("SELECT count(*) FROM secx WHERE secx MATCH ?", (f'"{w}"',)).fetchone()[0]
+    assert written("colour") == 1
+    r = svc.t_read(AGENT, "ws", "notes/uk.md")["revision"]
+    r = svc.t_edit(OWNER, "ws", "notes/uk.md", "The colour palette", "The shade palette", r)["revision"]
+    assert written("colour") == 1                                          # the title still has it
+    svc.t_delete(OWNER, "ws", "notes/uk.md", r)
+    assert written("colour") == 0 and written("shade") == 0
 
 
 def test_search_by_filters_alone(env):

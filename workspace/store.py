@@ -173,16 +173,58 @@ def link_keys(rel: str, fm: dict, title: str) -> list[str]:
     return [rel] + sorted({"title:" + str(n).strip().lower() for n in names if str(n).strip()})
 
 
-def fts_query(q: str) -> str:
-    """Words and "quoted phrases" OR-ed together, so a plain question still finds pages; bm25 ranks pages
-    that match more of them higher."""
-    phrases = re.findall(r'"([^"]+)"', q)
-    rest = re.sub(r'"[^"]*"', " ", q)
-    words = [w for w in re.findall(r"[\w][\w.\-]*", rest) if len(w) > 1 or w.isdigit()]
-    terms = ['"' + p.replace('"', "") + '"' for p in phrases] + ['"' + w + '"' for w in words]
-    if not terms:
+def query_groups(q: str) -> list[list[str]]:
+    """The query's terms, in order: each word or "quoted phrase" is one group; `a OR b` (OR in capitals) makes
+    alternatives that fill one group. Terms are FTS5 strings (quoted, so nothing in them is an operator)."""
+    groups: list[list[str]] = []
+    join = False
+    for phrase, word in re.findall(r'"([^"]*)"|([\w][\w.\-]*)', q):
+        if word == "OR":
+            join = bool(groups)
+            continue
+        text = phrase.replace('"', " ").strip() if phrase else word
+        if not text or (word and len(word) < 2 and not word.isdigit()):
+            continue
+        term = '"' + text + '"'
+        if join:
+            groups[-1].append(term)
+        elif not any(term in g for g in groups):
+            groups.append([term])
+        join = False
+    if not groups:
         raise StoreError("empty query")
-    return " OR ".join(dict.fromkeys(terms))
+    return [list(dict.fromkeys(g)) for g in groups]
+
+
+# Words a question is built from that never say which page answers: left out of ranking unless quoted or the
+# query has nothing else, and not reported as matched or missing.
+STOPWORDS = frozenset("""a about an and are as at be by can could do does for from had has have how i if in into is
+it its me my of on or our should that the their them then there these they this to was we were what when where
+which who why with would you your""".split())
+
+
+def as_written(word: str) -> str | None:
+    """An FTS5 query (for the unstemmed secx) for a word's inflected forms, which match the word as written,
+    unlike other words that only share its Porter stem: generated -> generate, generated, generates, generating
+    (not general); contacts -> contact, contacts, contacted, ...; universe -> not universal. Derived words
+    (configure/configuration) don't count as written either. None for a term that isn't one plain word (a
+    phrase, apps-1, ddns.py): those match as written already."""
+    w = word.lower()
+    if not re.fullmatch(r"[^\W\d_]{2,}", w):
+        return None
+    base = w
+    for suf, add in (("ies", "y"), ("es", ""), ("ed", ""), ("ing", ""), ("ly", ""), ("s", "")):
+        if w.endswith(suf) and len(w) - len(suf) >= 3 and not (suf == "es" and not re.search(r"(s|x|z|ch|sh)es$", w)):
+            base = w[:-len(suf)] + add
+            break
+    forms = {w, base} | {base + x for x in ("s", "es", "ed", "ing", "er", "ers", "ly", "e", "ed")}
+    if base.endswith("e"):
+        forms |= {base + "d", base[:-1] + "ing", base[:-1] + "er", base[:-1] + "ers"}
+    if base.endswith("y"):
+        forms |= {base[:-1] + "ies", base[:-1] + "ied", base[:-1] + "ier"}
+    if len(base) >= 3 and base[-1] not in "aeiouwxy" and base[-2] in "aeiou" and base[-3] not in "aeiou":
+        forms |= {base + base[-1] + x for x in ("ed", "ing", "er")}       # stop -> stopped, run -> running
+    return " OR ".join(f'"{f}"' for f in sorted(forms))
 
 
 # ---- secrets ----------------------------------------------------------------------------------------------------
@@ -1033,7 +1075,7 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
 
 # ---- search index -----------------------------------------------------------------------------------------------
 
-SCHEMA_VERSION = "6"            # 6: CRLF frontmatter is parsed (pages indexed without it before)
+SCHEMA_VERSION = "7"            # 7: secx, the unstemmed words; 6: CRLF frontmatter is parsed
 
 
 def _date_epoch(value: str, field_name: str) -> int:
@@ -1059,17 +1101,28 @@ class Index:
             row = self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
             if not row or row[0] != SCHEMA_VERSION:
                 self.db.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sec; "
-                                      "DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS links;")
+                                      "DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS secx_words; "
+                                      "DROP TABLE IF EXISTS secx;")
             self.db.executescript("""
               CREATE TABLE IF NOT EXISTS files(store TEXT, path TEXT, title TEXT, size INT, changed INT,
                                                revision TEXT, fm TEXT, r0 INT, r1 INT, PRIMARY KEY(store, path));
               CREATE VIRTUAL TABLE IF NOT EXISTS sec USING fts5(store UNINDEXED, path, heading, body, meta,
                                                start UNINDEXED, end UNINDEXED, tokenize='porter unicode61');
+              -- the same sections' words as written (no stemming, no text, no positions: about 5% of the
+              -- index), so search can tell 'generated' from 'general', which share the Porter stem 'gener'
+              CREATE VIRTUAL TABLE IF NOT EXISTS secx USING fts5(path, heading, body, meta, content='',
+                                               detail=none, tokenize='unicode61');
+              CREATE VIRTUAL TABLE IF NOT EXISTS secx_words USING fts5vocab(secx, 'row');
               CREATE TABLE IF NOT EXISTS heads(store TEXT PRIMARY KEY, head TEXT);
               CREATE TABLE IF NOT EXISTS links(store TEXT, src TEXT, dst TEXT);
               CREATE INDEX IF NOT EXISTS links_dst ON links(store, dst);
               CREATE INDEX IF NOT EXISTS links_src ON links(store, src);""")
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
+            # search's scratch tables: this connection only, in memory (the image's root may be read-only)
+            self.db.executescript("""PRAGMA temp_store = MEMORY;
+              CREATE TEMP TABLE IF NOT EXISTS m(rid INTEGER PRIMARY KEY, store TEXT, path TEXT, b REAL);
+              CREATE TEMP TABLE IF NOT EXISTS sg(rid INTEGER, g INTEGER, written INTEGER);
+              CREATE INDEX IF NOT EXISTS temp.sg_rid ON sg(rid);""")
             self.db.commit()
 
     def index_file(self, store: Store, rel: str, changed: int | None = None, manifest: dict | None = None,
@@ -1081,7 +1134,7 @@ class Index:
             if not fresh:
                 old = self.db.execute("SELECT r0, r1 FROM files WHERE store=? AND path=?", (store.name, rel)).fetchone()
                 if old and old[0] is not None:    # a file's sections have consecutive rowids: delete by range
-                    self.db.execute("DELETE FROM sec WHERE rowid BETWEEN ? AND ?", old)
+                    self._drop_sec("rowid BETWEEN ? AND ?", old)
                 self.db.execute("DELETE FROM files WHERE store=? AND path=?", (store.name, rel))
                 self.db.execute("DELETE FROM links WHERE store=? AND src=?", (store.name, rel))
             try:
@@ -1097,9 +1150,13 @@ class Index:
             fields = m["search"].get("meta_fields") or DEFAULT_META_FIELDS
             meta = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v)
                             for k, v in fm.items() if k in fields and v is not None)
-            ids = [self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?)",
-                                   (store.name, rel, s["heading"] or title, s["body"], meta, s["start"], s["end"])
-                                   ).lastrowid for s in sections(text)]
+            ids = []
+            for s in sections(text):
+                rid = self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?)", (store.name, rel, s["heading"] or title,
+                                      s["body"], meta, s["start"], s["end"])).lastrowid
+                self.db.execute("INSERT INTO secx(rowid, path, heading, body, meta) VALUES(?,?,?,?,?)",
+                                (rid, rel, s["heading"] or title, s["body"], meta))
+                ids.append(rid)
             self.db.executemany("INSERT INTO links VALUES(?,?,?)", [(store.name, rel, d) for d in page_links(rel, text)])
             self.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)",
                             (store.name, rel, title, len(data), changed or 0, blob_hash(data),
@@ -1146,7 +1203,7 @@ class Index:
             known = {}
             if full or not row:
                 times = self._times(store, None)
-                self.db.execute("DELETE FROM sec WHERE store=?", (store.name,))
+                self._drop_sec("store=?", (store.name,))
                 self.db.execute("DELETE FROM files WHERE store=?", (store.name,))
                 self.db.execute("DELETE FROM links WHERE store=?", (store.name,))
                 changed = store.files()
@@ -1176,7 +1233,8 @@ class Index:
             return self.refresh(store)                    # a small catch-up: one transaction as usual
         m, times, changed = store.manifest(), self._times(store, None), store.files()
         with self.mu:                                     # no heads row until the end: a crash midway rebuilds
-            for t in ("heads", "sec", "files", "links"):
+            self._drop_sec("store=?", (store.name,))
+            for t in ("heads", "files", "links"):
                 self.db.execute(f"DELETE FROM {t} WHERE store=?", (store.name,))
             self.db.commit()
         progress(0, len(changed))
@@ -1191,30 +1249,39 @@ class Index:
             self.db.commit()
         return len(changed)
 
+    def _drop_sec(self, where: str, args) -> None:
+        """Delete sections from sec and secx. secx keeps no text, so FTS5 needs each row's words back to remove
+        them: they come from sec, which indexed the same values. Caller holds self.mu."""
+        self.db.execute(f"INSERT INTO secx(secx, rowid, path, heading, body, meta) SELECT 'delete', rowid, path, "
+                        f"heading, body, meta FROM sec WHERE {where}", args)
+        self.db.execute(f"DELETE FROM sec WHERE {where}", args)
+
     def forget(self, keep: set[str]) -> list[str]:
         """Drop every store not in keep (removed from the registry)."""
         with self.mu:
             gone = [r[0] for r in self.db.execute("SELECT store FROM heads").fetchall() if r[0] not in keep]
             for s in gone:
-                for t in ("sec", "files", "heads", "links"):
+                self._drop_sec("store=?", (s,))
+                for t in ("files", "heads", "links"):
                     self.db.execute(f"DELETE FROM {t} WHERE store=?", (s,))
             self.db.commit()
         return gone
 
     def search(self, query: str, stores: list[str], filters: dict | None = None, limit: int = 10,
                path: str | None = None, changed_after: str | None = None, changed_before: str | None = None,
-               demote: dict[str, dict] | None = None, per_file: bool = True, links_to: str | None = None
+               demote: dict[str, dict] | None = None, links_to: str | None = None
                ) -> list[dict]:
         """filters: frontmatter field -> exact value, a list (any of), or {"after": x, "before": y} (string
         order, so ISO dates work). A list-valued field matches if any element does. demote: store -> {paths:
-        [globs], where: {field: [values]}}; demoted pages come after every page that isn't. per_file: one
-        hit per file (its best section), with up to five other matching sections in `also`."""
+        [globs], where: {field: [values]}}; demoted pages come after every page that isn't. One hit
+        per page, with up to five of its other matching sections in `also`. Ranking: see _ranked."""
         if not stores:
             return []
         try:
-            q = fts_query(query) if (query or "").strip() else None
+            groups = query_groups(query) if (query or "").strip() else None
         except StoreError:
-            q = None                                      # no searchable words (e.g. one letter)
+            groups = None                                 # no searchable words (e.g. one letter)
+        q = " OR ".join(dict.fromkeys(t for g in groups for t in g)) if groups else None
         if not q and not (filters or path or links_to or changed_after or changed_before):
             raise StoreError("empty query: give words (two letters or more), or narrow without words: filters "
                              "(e.g. {\"number\": \"S-1042\"}), path, changed_after / changed_before or links_to "
@@ -1257,50 +1324,145 @@ class Index:
         if changed_before:
             where.append("files.changed < ?"); args.append(_date_epoch(changed_before, "changed_before"))
         limit = max(1, min(limit, 50))
-        if q:
-            sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
-                             snippet(sec, 3, '**', '**', '…', 16), bm25(sec, 0, 3.0, 4.0, 1.0, 2.0) AS rank,
-                             files.fm, files.changed
-                      FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                      WHERE sec MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?"""
-            params = [q, *args]
-        else:                                             # no words: the pages that match, newest first
-            sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
-                             substr(sec.body, 1, 160), -files.changed AS rank, files.fm, files.changed
-                      FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                      WHERE {' AND '.join(where)} ORDER BY rank, sec.path, sec.start LIMIT ?"""
-            params = args
         with self.mu:
             try:
-                rows = self.db.execute(sql, [*params, limit * 10 if per_file else limit * 3]).fetchall()
+                if q:
+                    return self._ranked(groups, q, stores, where, args, limit, demote,
+                                        quoted={x.strip().lower() for x in re.findall(r'"([^"]*)"', query)})
+                rows = self.db.execute(
+                    f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                               substr(sec.body, 1, 160), files.fm, files.changed
+                        FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
+                        WHERE {' AND '.join(where)} ORDER BY files.changed DESC, sec.path, sec.start LIMIT ?""",
+                    [*args, limit * 10]).fetchall()
             except sqlite3.OperationalError as e:
                 raise StoreError(f"search failed: {e}")
-        scored = []
+            finally:
+                self.db.commit()                          # end the transaction search's scratch tables opened
+        # no words: the pages that match, newest first
+        rows = sorted(rows, key=lambda r: self._demoted(demote, r[0], r[1], r[8]))
+        out, seen = [], set()
         for r in rows:
-            low, d = False, (demote or {}).get(r[0]) or {}
-            if d:
-                fm = json.loads(r[9]) if r[9] else {}
-                low = any(fnmatch.fnmatch(r[1], g) for g in d.get("paths") or []) or any(
-                    str(fm.get(k)) in [str(x) for x in (v if isinstance(v, list) else [v])]
-                    for k, v in (d.get("where") or {}).items())
-            scored.append(((low, r[8]), r))
-        scored.sort(key=lambda x: x[0])        # demoted pages after every other hit, each group by bm25
-        out, by_file = [], {}
-        for _, r in scored:
-            key = (r[0], r[1])
-            if per_file and key in by_file:
-                if q and len(by_file[key]["also"]) < 5:
-                    by_file[key]["also"].append({"heading": r[2], "lines": f"{r[3]}-{r[4]}"})
+            if (r[0], r[1]) in seen:
                 continue
-            hit = {"store": r[0], "path": r[1], "title": r[5], "heading": r[2], "lines": f"{r[3]}-{r[4]}",
-                   "snippet": r[7].replace("\n", " "), "revision": r[6],
-                   "changed": time.strftime("%Y-%m-%d", time.gmtime(r[10])) if r[10] else None, "also": []}
-            by_file[key] = hit
-            out.append(hit)
-        out = out[:limit]
-        for h in out:
-            if not h["also"]:
-                del h["also"]
+            seen.add((r[0], r[1]))
+            out.append(self._hit(r[:8], r[9]))
+        return out[:limit]
+
+    @staticmethod
+    def _demoted(demote: dict | None, store: str, path: str, fm_json: str | None) -> bool:
+        d = (demote or {}).get(store) or {}
+        if not d:
+            return False
+        fm = json.loads(fm_json) if fm_json else {}
+        return any(fnmatch.fnmatch(path, g) for g in d.get("paths") or []) or any(
+            str(fm.get(k)) in [str(x) for x in (v if isinstance(v, list) else [v])]
+            for k, v in (d.get("where") or {}).items())
+
+    @staticmethod
+    def _hit(r, changed) -> dict:
+        return {"store": r[0], "path": r[1], "title": r[5], "heading": r[2], "lines": f"{r[3]}-{r[4]}",
+                "snippet": (r[7] or "").replace("\n", " "), "revision": r[6],
+                "changed": time.strftime("%Y-%m-%d", time.gmtime(changed)) if changed else None}
+
+    COVERAGE_POWER = 3       # a page's bm25 is scaled by (its share of the query's weight) ** this
+    STEM_ONLY = 0.5          # the weight a word keeps when a page has it only through its Porter stem
+    COMMON = 0.3             # in a large index, a word in more than this share of sections is left out
+    LARGE = 2000             # sections: below this every word counts (and costs little)
+
+    def _ranked(self, groups, q, stores, where, args, limit, demote, quoted=frozenset()) -> list[dict]:
+        """Rank pages by bm25, scaled by how much of the query each contains.
+
+        Coverage is per page, over all its sections: a page whose title names the product and whose body says
+        what failed has every word, though no one section does. Each query group (a word, a "phrase", or
+        alternatives joined by OR) weighs its idf, so rare words count most and a missing 'the' or 'how' costs
+        little; a word the page has only through its Porter stem ('general' for 'generated') keeps STEM_ONLY of
+        its weight. A page's score is its best section's bm25 times (its share of the query's weight) **
+        COVERAGE_POWER, so a page missing one of two rare words keeps an eighth of its score, and repeating the
+        words it has can't lift it over the page that has them all. (Strict all-words-first did worse on real
+        agent queries, which often add a word the answer page lacks.) The hit shows the page's section with the
+        most of the query. Caller holds self.mu."""
+        db = self.db
+        # Words in most sections ('the', 'how', 'error' in a store of error reports) say nothing about which page
+        # answers, and each costs a pass over nearly every section: leave them out when the query has others.
+        sections_all = db.execute("SELECT sum(r1 - r0 + 1) FROM files").fetchone()[0] or 1
+        def common(g):
+            n = 0
+            for t in g:
+                w = t.strip('"').lower()
+                if not re.fullmatch(r"\w+", w):
+                    return False
+                n += (db.execute("SELECT doc FROM secx_words WHERE term = ?", (w,)).fetchone() or (0,))[0]
+            return n > self.COMMON * sections_all
+        content = [g for g in groups if not (len(g) == 1 and g[0].strip('"').lower() in STOPWORDS - quoted)]
+        rare = [g for g in content if not common(g)] if sections_all >= self.LARGE else content
+        if rare and len(rare) < len(groups):
+            groups, q = rare, " OR ".join(dict.fromkeys(t for g in rare for t in g))
+        elif not rare:                                   # only common words: plain bm25, nothing to weigh
+            groups = []
+        pages = db.execute(f"SELECT count(*) FROM files WHERE store IN ({','.join('?' * len(stores))})",
+                           stores).fetchone()[0] or 1
+        join_files = "JOIN files ON files.store = sec.store AND files.path = sec.path" if any(
+            "files." in w for w in where) else ""
+        db.execute("DELETE FROM m"); db.execute("DELETE FROM sg")
+        # every matching section once, with its bm25; then per group the sections that hold it, by stem and as
+        # written (rowids only: the index answers those without reading a row)
+        db.execute(f"""INSERT INTO m SELECT sec.rowid, sec.store, sec.path, bm25(sec, 0, 3.0, 4.0, 1.0, 2.0)
+                       FROM sec {join_files} WHERE sec MATCH ? AND {' AND '.join(where)}""", [q, *args])
+        for gi, g in enumerate(groups):
+            db.execute(f"INSERT INTO sg SELECT rowid, {gi}, 0 FROM sec WHERE sec MATCH ?", [" OR ".join(g)])
+            written = [as_written(t.strip('"')) for t in g]
+            if all(written):
+                db.execute(f"INSERT INTO sg SELECT rowid, {gi}, 1 FROM secx WHERE secx MATCH ?", [" OR ".join(written)])
+            else:                                        # a phrase or a compound term: matches as written
+                db.execute(f"INSERT INTO sg SELECT rid, {gi}, 1 FROM sg WHERE g = {gi}")
+        # a page has a group if it matches by stem (an as-written form alone, in a page that doesn't, isn't the
+        # word as searched); it has it as written if any of its sections does
+        have = db.execute("SELECT m.store, m.path, sg.g, max(sg.written) FROM sg JOIN m ON m.rid = sg.rid "
+                          "GROUP BY m.store, m.path, sg.g HAVING min(sg.written) = 0").fetchall()
+        df = Counter(g for _, _, g, _ in have)
+        idf = [math.log(1 + (pages - df.get(gi, 0) + 0.5) / (df.get(gi, 0) + 0.5)) for gi in range(len(groups))]
+        total = sum(idf) or 1.0
+        page: dict[tuple, dict] = {}
+        for st, path, g, written in have:
+            p = page.setdefault((st, path), {"w": 0.0, "mask": 0})
+            p["w"] += idf[g] * (1 if written else self.STEM_ONLY)
+            p["mask"] |= 1 << g
+        fm_col, fm_join = ("files.fm", "JOIN files ON files.store = m.store AND files.path = m.path") if demote \
+            else ("NULL", "")
+        for st, path, b, fm in db.execute(f"SELECT m.store, m.path, min(m.b), {fm_col} FROM m {fm_join} "
+                                          f"GROUP BY m.store, m.path"):
+            p = page.setdefault((st, path), {"w": total, "mask": 0})
+            p["score"] = b * (p["w"] / total) ** self.COVERAGE_POWER
+            p["low"] = self._demoted(demote, st, path, fm)
+        top = sorted(page, key=lambda k: (page[k]["low"], page[k]["score"], k))[:limit]
+        informative = [gi for gi in range(len(groups)) if df.get(gi, 0) <= pages / 4] or list(range(len(groups)))
+        label = lambda gi: " OR ".join(t.strip('"') for t in groups[gi])
+        out = []
+        for k in top:
+            p = page[k]
+            r0, r1 = db.execute("SELECT r0, r1 FROM files WHERE store = ? AND path = ?", k).fetchone()
+            rows = db.execute("SELECT m.rid, m.b, (SELECT count(DISTINCT g) FROM sg WHERE sg.rid = m.rid AND "
+                              "sg.written = 0) FROM m "
+                              "WHERE m.rid BETWEEN ? AND ?", (r0, r1)).fetchall()
+            rows.sort(key=lambda x: (-x[2], x[1]))      # the section with the most of the query, then by bm25
+            r = db.execute("""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                                     snippet(sec, 3, '**', '**', '…', 16), files.changed
+                              FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
+                              WHERE sec MATCH ? AND sec.rowid = ?""", (q, rows[0][0])).fetchone()
+            h = self._hit(r[:8], r[8])
+            got = [gi for gi in range(len(groups)) if p["mask"] >> gi & 1]
+            if groups:
+                h["matched"] = [label(gi) for gi in got]
+            lacking = [label(gi) for gi in informative if gi not in got]
+            if lacking:
+                h["missing"] = lacking
+            also = sorted(rows[1:], key=lambda x: x[1])[:5]
+            if also:
+                h["also"] = [{"heading": a[0], "lines": f"{a[1]}-{a[2]}"} for a in db.execute(
+                    f"SELECT heading, start, end FROM sec WHERE rowid IN ({','.join('?' * len(also))}) ORDER BY start",
+                    [x[0] for x in also])]
+            out.append(h)
         return out
 
     def listing(self, store: str, prefix: str = "") -> list[dict]:

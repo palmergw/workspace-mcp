@@ -67,7 +67,8 @@ BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, go
 Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
 read-only), protected folders, size class, purpose, and where its conventions and rules live. Other knowledge
 servers may be connected too, each with its own stores: search the one whose stores cover the topic.
-- Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too). One hit per page. Narrow with
+- Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too; pages with every word first,
+  and each hit lists the words it `matched` and is `missing`). One hit per page. Narrow with
   `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
   `changed_after`/`changed_before`. With no `stores`, it searches the default ones. To look a page up by a field
   (an ID, number or alias), give `filters` and no words.
@@ -900,9 +901,12 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                changed_after: str | None = None, changed_before: str | None = None, limit: int = 10,
                links_to: str | None = None, filter: dict[str, str | list[str] | dict[str, str]] | None = None
                ) -> dict:
-        """Ranked keyword search over this server's stores. Words are OR-ed and ranked by how well a section matches, so plain questions work;
-        use "quoted phrases" for exact sequences. One hit per page: its best section, plus other matching sections
-        in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
+        """Ranked keyword search over this server's stores. Plain questions work: a page needn't have every word,
+        but pages that have all of them (anywhere on the page) rank first, rare words count most, and words that
+        are in most pages barely count. Use "quoted phrases" for exact sequences and `a OR b` for alternatives.
+        One hit per page: the section with the most of the query, plus other matching sections in `also`;
+        `matched` lists the query words the page has and `missing` the telling ones it lacks, so open a page that
+        matches everything even if its title looks off. stores: which to search (default: the stores marked default). path: a folder prefix.
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
         {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
         commit. links_to: a page's path: only pages that link to it (backlinks, by relative link or [[wikilink]]).

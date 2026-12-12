@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Search ranks the page with every word first.** Search used to rank sections by bm25 over any of the
+  words, so pages repeating two common query words (in title and headings) buried the one page that had them
+  all; on a 16,000-page test store that page ranked past 50. A page's score is now its best section's bm25 times
+  (its share of the query) cubed, where coverage counts the whole page (title, frontmatter and every section)
+  and each word weighs its idf: a page missing a rare word drops far, one missing 'the' or 'how' barely moves.
+  Strict all-words-first was tried and ranked worse on real agent queries, which often add a word the answer
+  lacks. `a OR b` (capital OR) is one slot either word fills; a "quoted phrase" is one term.
+- **A word as written beats one that only shares its stem.** Porter stems 'general' and 'generated' alike, so
+  a page about one flooded searches for the other. The index keeps the words as written too (a contentless
+  table, about 5% of its size), and a word a page has only through its stem counts half. Inflections
+  (contact/contacts, fail/failed) still count in full. The index schema moves to 7: the first start rebuilds it.
+- **Hits say which words matched.** Each hit lists the query words its page has (`matched`) and the telling
+  ones it lacks (`missing`), and shows the section that holds the most of the query.
+- **Question words don't count.** Function words (how, do, the, for, …) are left out of ranking and of
+  `matched`/`missing`, unless quoted or the query has nothing else; in a large store (over 2,000 sections) so is
+  any word in more than 30% of sections. This also keeps long questions as fast as before.
+
 ## 2.2.1 (2026-12-11)
 
 - **CRLF pages keep their frontmatter.** A page saved with Windows line endings (or a UTF-8 BOM) lost its
