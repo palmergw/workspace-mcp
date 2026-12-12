@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 (2026-12-12)
 
 - **Search ranks the page with every word first.** Search used to rank sections by bm25 over any of the
   words, so pages repeating two common query words (in title and headings) buried the one page that had them

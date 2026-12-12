@@ -1,7 +1,7 @@
 # The version lives here and nowhere else: /status, the server's log, `cli --version` and the image all read it.
 [project]
 name = "workspace-mcp"
-version = "2.2.1"
+version = "2.3.0"
 description = "Shared, versioned memory for AI agents: markdown stores in git behind one MCP service"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
