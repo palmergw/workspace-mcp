@@ -68,7 +68,8 @@ read-only), protected folders, size class, purpose, and where its conventions an
 servers may be connected too, each with its own stores: search the one whose stores cover the topic.
 - Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too). One hit per page. Narrow with
   `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
-  `changed_after`/`changed_before`. With no `stores`, it searches the default ones.
+  `changed_after`/`changed_before`. With no `stores`, it searches the default ones. To look a page up by a field
+  (an ID, number or alias), give `filters` and no words.
 - Read: `read` a whole file, one section (heading=) or a line range (lines='40-80'). Note the revision.
 - Links: results carry `url` (that revision, at that spot) and `url_latest`. Give people the link when you point
   them at a page, instead of pasting the page. When a person gives you a link (or store:path#Heading), pass it
@@ -893,17 +894,19 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     def search(ctx: Context, query: str = "", stores: list[str] | None = None,
                filters: dict[str, str | list[str] | dict[str, str]] | None = None, path: str | None = None,
                changed_after: str | None = None, changed_before: str | None = None, limit: int = 10,
-               links_to: str | None = None) -> dict:
+               links_to: str | None = None, filter: dict[str, str | list[str] | dict[str, str]] | None = None
+               ) -> dict:
         """Ranked keyword search over this server's stores. Words are OR-ed and ranked by how well a section matches, so plain questions work;
         use "quoted phrases" for exact sequences. One hit per page: its best section, plus other matching sections
         in `also`. stores: which to search (default: the stores marked default). path: a folder prefix.
         filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
         {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
-        commit. links_to: a page's path: only pages that link to it (backlinks, by relative link or [[wikilink]]);
-        with no query, every such page. Returns store, path, heading, line range, snippet, revision, changed date
-        and `url`."""
-        return run_tool(ctx, "search", svc.t_search, query, stores, filters, limit, path, changed_after,
-                        changed_before, links_to, key="hits", names=stores)
+        commit. links_to: a page's path: only pages that link to it (backlinks, by relative link or [[wikilink]]).
+        query may be empty when you narrow otherwise: filters alone look a page up by a field, e.g.
+        filters={"number": "S-1042"} or {"aliases": "vpn"}, with no words to guess; matches come newest first.
+        Returns store, path, heading, line range, snippet, revision, changed date and `url`."""
+        return run_tool(ctx, "search", svc.t_search, query, stores, {**(filter or {}), **(filters or {})} or None,
+                        limit, path, changed_after, changed_before, links_to, key="hits", names=stores)
 
     @mcp.tool()
     def read(ctx: Context, store: str | None = None, path: str | None = None, heading: str | None = None,

@@ -10,6 +10,10 @@
 - **Docs: keep `/data` on a Docker volume.** The quick start puts `/data` on a named volume (with the `chown`
   step and `nocopy` mount that `--user` needs), and the README and operations guide say why: on a Docker Desktop bind mount a 16,000-page
   store took 15 minutes to sync and seconds per call. The "not writable" error gives the `chown` command.
+- **Search by filters alone.** `search` with filters (or `path`, change dates, `links_to`) and no words returns
+  the matching pages, newest first, so an agent can look a page up by an ID field (`{"number": "S-1042"}`)
+  without guessing words. A query with no searchable words (one letter) counts as none. `filter` is accepted
+  as another name for `filters`.
 
 ## 2.1.1 (2026-12-11)
 

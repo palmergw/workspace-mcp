@@ -1132,6 +1132,42 @@ def serve(svc):
     return server, f"http://127.0.0.1:{port}"
 
 
+def test_search_by_filters_alone(env):
+    """Look a page up by an ID field without guessing its words."""
+    svc, seed = env["svc"], env["seed"]
+    (seed / "tickets").mkdir()
+    (seed / "tickets/a.md").write_text("---\ntitle: VPN drops\nnumber: S-114294\naliases: [vpn, wireguard]\n---\n\n# VPN\n")
+    (seed / "tickets/b.md").write_text("---\ntitle: Printer\nnumber: S-114295\n---\n\n# Printer\n")
+    (seed / "tickets/c.md").write_text("---\ntitle: Old ID\nnumber: 114294\n---\n\n# Numeric\n")
+    commit_all(seed, "tickets"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
+    svc.sync_all()
+    hit = lambda **kw: [h["path"] for h in svc.t_search(AGENT, kw.pop("query", ""), **kw)]
+    assert hit(filters={"number": "S-114294"}) == ["tickets/a.md"]
+    assert hit(query="x", filters={"number": "S-114294"}) == ["tickets/a.md"]          # no searchable words
+    assert hit(filters={"aliases": "wireguard"}) == ["tickets/a.md"]                   # one of a list
+    assert hit(filters={"number": "114294"}) == ["tickets/c.md"]                       # a YAML number
+    assert sorted(hit(path="tickets/", filters={"number": ["S-114294", "S-114295"]})) == ["tickets/a.md",
+                                                                                           "tickets/b.md"]
+    with pytest.raises(StoreError, match="empty query: give words .* or narrow without words"):
+        svc.t_search(AGENT, "x")
+
+
+def test_search_tool_takes_filter_as_an_alias(env):
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    server, base = serve(env["svc"])
+    try:
+        async def go():
+            http = httpx.AsyncClient(headers={"Authorization": "Bearer tok-agent"}, timeout=30)
+            async with Client(streamable_http_client(base + "/mcp", http_client=http)) as c:
+                r = await c.call_tool("search", {"filter": {"type": "service"}})
+                return r.is_error, json.loads(r.content[0].text)
+        err, out = asyncio.run(go())
+        assert not err and [h["path"] for h in out["hits"]] == ["notes/traefik.md"]
+    finally:
+        server.should_exit = True
+
+
 def test_first_sync_runs_behind_a_live_listener(env, tmp_path, caplog):
     """A large store's first sync can take minutes. The listener is up meanwhile: /livez 200, /healthz and /status
     503 "syncing" with progress, tools say how long to wait; once indexed, everything is served."""

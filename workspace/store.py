@@ -1169,11 +1169,14 @@ class Index:
         hit per file (its best section), with up to five other matching sections in `also`."""
         if not stores:
             return []
-        if not (query or "").strip():
-            if not links_to:
-                raise StoreError("empty query")
-            query = None                                  # backlinks alone: every page that links to it
-        q = fts_query(query) if query else None
+        try:
+            q = fts_query(query) if (query or "").strip() else None
+        except StoreError:
+            q = None                                      # no searchable words (e.g. one letter)
+        if not q and not (filters or path or links_to or changed_after or changed_before):
+            raise StoreError("empty query: give words (two letters or more), or narrow without words: filters "
+                             "(e.g. {\"number\": \"S-1042\"}), path, changed_after / changed_before or links_to "
+                             "list every page that matches")
         where, args = [f"sec.store IN ({','.join('?' * len(stores))})"], list(stores)
         if links_to:
             target = links_to.strip().lstrip("/")
@@ -1219,11 +1222,11 @@ class Index:
                       FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
                       WHERE sec MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?"""
             params = [q, *args]
-        else:                                             # no words: newest pages first
+        else:                                             # no words: the pages that match, newest first
             sql = f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
                              substr(sec.body, 1, 160), -files.changed AS rank, files.fm, files.changed
                       FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                      WHERE {' AND '.join(where)} ORDER BY rank, sec.start LIMIT ?"""
+                      WHERE {' AND '.join(where)} ORDER BY rank, sec.path, sec.start LIMIT ?"""
             params = args
         with self.mu:
             try:
