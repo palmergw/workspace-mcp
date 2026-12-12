@@ -80,8 +80,10 @@ servers may be connected too, each with its own stores: search the one whose sto
   them at a page, instead of pasting the page. When a person gives you a link (or store:path#Heading), pass it
   as `url` to read or edit: it opens the page at that section or those lines.
 - Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
-  revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If the file
-  changed, re-read and redo. `create` adds a file. Never write secret values; name where a secret lives instead.
+  revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If others changed
+  other parts of the page since, your edit is merged; if they changed the same text, re-read and redo. To add
+  lines to a log, list or table, use `edit` with append='<lines>' (heading= for the end of a section), not
+  old/new: no revision, never a conflict. `create` adds a file. Never write secret values; name where a secret lives instead.
 - Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
   `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
   nothing until they merge it. Give the user the link it returns.
@@ -443,9 +445,14 @@ class Service:
             except Exception as e:
                 log.error("gc %s: %s", s.name, e)
 
-    def after_write(self, s: Store):
-        self.index.refresh(s)
+    def written(self, s: Store, write: Callable[[], dict]) -> dict:
+        """Run a write and index it before the store lock is released: the index reads the working tree, which
+        the next write changes, and re-taking the lock would queue behind other writers' pushes."""
+        with s.lock:
+            r = write()
+            self.index.refresh(s)
         self.refresh_guidance()
+        return r
 
     def refresh_guidance(self):
         """Rebuild the instructions from the stores' declarations. New clients get the new text on their next
@@ -714,9 +721,7 @@ class Service:
         results to a file still shows its model the page."""
         store, path, heading, lines, note = self._link_args(url, store, path, heading, lines)
         s = self.store(store)
-        with s.lock:
-            text, rev = s.read_raw(path)
-            head = s.head()
+        text, rev, head = s.read_served(path)            # never waits for a write's fetch and push
         r = self.with_rules(who, [s.name], {"store": store, "path": path})
         budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
         out = {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
@@ -734,7 +739,20 @@ class Service:
         return self.index.listing(store, prefix)
 
     def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
-               propose=False, url=None, review=None):
+               propose=False, url=None, review=None, append=None):
+        if append is not None:
+            if url:
+                store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
+            if old is not None or new is not None or edits or lines:
+                raise StoreError("append adds lines at the end of the page or of a section (heading=); give it "
+                                 "without old, new, edits or lines")
+            if propose:
+                raise StoreError("append can't be proposed; propose an edit (old, new) instead")
+            s = self.store(store)
+            r = {"store": s.name, **self.written(s, lambda: s.append(who, path, append, heading, review))}
+            return self.with_rules(who, [s.name], r)
+        if not revision:
+            raise StoreError("give the revision read returned (or append= to add lines without one)")
         if url:
             if edits:
                 raise StoreError("url= sets one scope; with edits=[...], give store and path and a heading or lines "
@@ -763,8 +781,7 @@ class Service:
             return self.with_rules(who, [s.name], s.propose(who, path, change, revision, f"Edit {path}"))
         if propose and review:
             raise StoreError("a proposal is reviewed in its pull request; drop review=")
-        r = {"store": s.name, **s.edit(who, path, edits, revision, review)}
-        self.after_write(s)
+        r = {"store": s.name, **self.written(s, lambda: s.edit(who, path, edits, revision, review))}
         return self.with_rules(who, [s.name], r)
 
     MAX_FILES = 500
@@ -778,8 +795,7 @@ class Service:
             files = [f if isinstance(f, dict) else f.model_dump() for f in files]
             if not files or len(files) > self.MAX_FILES:
                 raise StoreError(f"files takes 1 to {self.MAX_FILES} pages per call")
-            r = {"store": s.name, **s.create_many(who, files, review)}
-            self.after_write(s)
+            r = {"store": s.name, **self.written(s, lambda: s.create_many(who, files, review))}
             return self.with_rules(who, [s.name], r)
         if path is None or content is None:
             raise StoreError("give path and content (or files=[{path, content}, ...])")
@@ -789,23 +805,21 @@ class Service:
         if propose:
             return self.with_rules(who, [s.name], s.propose(who, path, lambda _: content, None, f"Create {path}",
                                                             create=True))
-        r = s.write(who, path, content, None, f"Create {path}", must_not_exist=True, review=review)
-        self.after_write(s)
+        r = self.written(s, lambda: s.write(who, path, content, None, f"Create {path}", must_not_exist=True,
+                                            review=review))
         return self.with_rules(who, [s.name], r)
 
     def t_delete(self, who, store, path, revision, propose=False):
         s = self.store(store)
         if propose:
             return s.propose(who, path, lambda _: None, revision, f"Delete {path}")
-        r = s.write(who, path, None, revision, f"Delete {path}")
-        self.after_write(s)
+        r = self.written(s, lambda: s.write(who, path, None, revision, f"Delete {path}"))
         return r
 
     def t_reviews(self, who, store, done=None):
         s = self.store(store)
         if done:
-            r = s.review_done(who, done)
-            self.after_write(s)
+            r = self.written(s, lambda: s.review_done(who, done))
             return r
         return {"store": s.name, "requests": s.reviews(), "proposals": s.proposals()}
 
@@ -814,8 +828,7 @@ class Service:
 
     def t_revert(self, who, store, commit=None, since=None, session=None, commits=None, undo_run=None):
         s = self.store(store)
-        r = s.revert(who, commit, session, since, commits, undo_run)
-        self.after_write(s)
+        r = self.written(s, lambda: s.revert(who, commit, session, since, commits, undo_run))
         return r
 
 
@@ -946,17 +959,21 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         return run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None, key="files")
 
     @mcp.tool()
-    def edit(ctx: Context, revision: str, store: str | None = None, path: str | None = None,
+    def edit(ctx: Context, revision: str = "", store: str | None = None, path: str | None = None,
              old: str | None = None, new: str | None = None,
              heading: str | None = None, lines: str | None = None, edits: list[Replacement] | None = None,
              run: str | None = None, old_string: str | None = None, new_string: str | None = None,
              old_text: str | None = None, new_text: str | None = None, propose: bool = False,
-             url: str | None = None, ref: str | None = None, review: str | None = None) -> dict:
+             url: str | None = None, ref: str | None = None, review: str | None = None,
+             append: str | None = None) -> dict:
         """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
         give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
         read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
         lines?}, ...]: applied in order as one commit, and if any fails nothing is saved. `revision` is what read
-        returned; if someone else changed the file since, the edit is refused: re-read and redo. `run`: your
+        returned; if someone changed other parts of the file since, the edit is merged with theirs (the result
+        says `merged`); if they changed the same lines or lines next to them, it is refused: re-read and redo. append='<lines>': add
+        lines at the end of the page, or of the section under `heading`, with no revision and no conflict (logs,
+        lists, table rows; start with a blank line for a new paragraph). `run`: your
         task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's
@@ -965,7 +982,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         ask a person to look at this run's changes (listed by `reviews`, with a link)."""
         return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
                         _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
-                        review, label=run, store=store, path=path)
+                        review, append, label=run, store=store, path=path)
 
     @mcp.tool()
     def create(ctx: Context, store: str, path: str | None = None, content: str | None = None, run: str | None = None,

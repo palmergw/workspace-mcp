@@ -89,7 +89,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_SYNC_SECONDS` | 60 | Pull interval |
 | `WS_HEALTH_MAX_AGE` | max(300, 5×sync) | Seconds without a good sync before `/healthz` fails |
 | `WS_GC_HOURS` | 24 | `git gc` interval per clone (automatic maintenance is off) |
-| `WS_SEARCH_WORKERS` | CPUs, at most 8 (0 with `--stdio`) | Processes that run searches, so searches from several agents run at once. Started as searches overlap and then kept; each holds about 17 MB, and they share the index file's page cache. `0` runs each search in its request's thread, one at a time. Start the service as `python -m workspace` (the image does) so they don't load the MCP server |
+| `WS_SEARCH_WORKERS` | CPUs, at most 8 (0 with `--stdio`) | Processes that run searches, so searches from several agents run at once. Started as searches overlap and then kept; each one's memory grows with the index (see [Capacity and scaling](#capacity-and-scaling)), and they share the index file's page cache. `0` runs each search in its request's thread, one at a time. Start the service as `python -m workspace` (the image does) so they don't load the MCP server |
 | `WS_MAX_CHARS` | 18000 | Cap on a `read` result, in bytes of its JSON with any rules it carries. Keep it below the smallest tool-result limit of your clients: Copilot CLI moves a result over 20,480 bytes to a temp file and shows its model a 500-character preview. A read past the cap stops early and says which `lines=` to read next |
 | `WS_MAX_CHARS_CLIENT` | none | Per-client caps, `client=bytes,…`, e.g. `copilot=12000,claude-code=40000`. The first entry that is part of the caller's client name (MCP `clientInfo.name`, or the gateway's client header; case ignored) wins. The audit log's `client` field shows the names your clients send |
 | `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
@@ -186,8 +186,8 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
   - `/status`: JSON per store; `phase` is `syncing` (with a 503, and per store `phase`, `indexed` and `total`)
     until the first sync ends, then `ready`. `push_reason` says why the last push failed, while it is failing: `ownership`
     (git's safe.directory check; see the quick start's note on bind mounts), `permission` (credentials, write
-    access or a branch rule), `network`, or `other`. A race with another writer is not a failure: the agent is
-    told to re-read and redo, and `/metrics` counts it. For every other reason the agent is told not to retry.
+    access or a branch rule), `network`, or `other`. A race with another writer is not a failure: the service
+    fetches and redoes the write on top of theirs (up to 6 times, backing off), and `/metrics` counts it. For every other reason the agent is told not to retry.
   - `/metrics`: Prometheus metrics: up, sync age, failing pushes, push races, files, tool calls by result,
     instruction size.
   - Alert on `workspace_up == 0` or `workspace_store_sync_age_seconds > 300`.
@@ -199,15 +199,29 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
 ## Capacity and scaling
 
 - **Searches run in parallel** in up to `WS_SEARCH_WORKERS` processes; writes go one at a time per store.
+- **Each search process's memory grows with the index**: about 17 MB of PSS with a 100 MB index, about 42 MB
+  with a 362 MB one (index pages it has read, and SQLite's caches). Eight processes and the server can come to
+  0.5 GB on a large store. Size the container's memory limit, or lower `WS_SEARCH_WORKERS`, from your own store:
+  after a burst of searches, read `Pss` in `/proc/<pid>/smaps_rollup` for each process in the container. Fewer
+  processes means searches wait for each other sooner; the audit log's `wait` phase shows how long.
 - **One instance per data volume** (a lock in `WS_DATA`). To scale, shard stores across instances; never run two
   instances on one volume.
+- **One writing instance per store.** Two instances can write to one repo safely (every push is checked against
+  the remote, and a lost race is redone), but each serves reads and search from its own clone, which catches up
+  only at its sync (`WS_SYNC_SECONDS`): a page written on one is missing on the other for up to that long. A
+  missing page's error says when the instance last synced.
 - **`/data` on a Docker-managed volume, not a host bind mount** on Docker Desktop (Windows, macOS): the host
   file share makes git and SQLite many times slower (one store of about 16,000 pages: first sync 15 minutes and
   calls of 1.4 to 33 s on a Windows bind mount; 14 s and about 0.3 s on a volume). A new volume belongs to the
   image's user (uid 65534); to run with `--user`, `chown` the volume to that user first and mount it with
   `nocopy` (see the README's quick start and "The data volume"). On Linux a bind mount is fine.
-- **Writes** take about 3 s at the median (fetch, commit, push), so one repo takes about 20 writes a minute. When
-  two writers race, the loser is told to re-read. A race isn't counted as a push failure.
+- **Writes** run one at a time per store: commit and push, with no fetch first (the push is refused if the remote
+  moved; then the service fetches and redoes the write). A write costs one push round trip plus a few local git
+  calls: with a remote 0.75 s away, 8 writers at once each waited about 3.6 s at the median. An edit made from an
+  out-of-date revision is merged unless it changes the same lines as a newer change, so agents rarely redo
+  writes. A race isn't counted as a push failure.
+- **Reads don't wait for writes:** `read` serves the last commit the instance pushed or pulled, without the store
+  lock. A store with no remote (a personal instance on a local clone) reads its working tree, under the lock.
 - **Index:** SQLite FTS5 at `WS_DATA/index/index.sqlite`, refreshed from the git diff after each write and sync.
   At 30,000 files: full rebuild 5.6 s, refresh 10 ms, query 50 ms. To force a rebuild, delete the file and
   restart. Consider another engine past about 500,000 sections, or once a rebuild takes over 10 minutes.

@@ -1,6 +1,8 @@
 """latency.py CODE_DIR STORE_DIR INDEX_DB [N] — time searches with the workspace package in CODE_DIR (a checkout
 of any version): STORE_DIR/queries.json one at a time, with each phase, then N (default 8) at once from threads.
-Builds INDEX_DB on the first run. W=n searches in n processes (versions from 2.4.0)."""
+Builds INDEX_DB on the first run. W=n searches in n processes (versions from 2.4.0). QUERIES=file reads the
+queries from another file: a JSON list of plain query strings, or of [query, expected path] pairs, which also
+reports where the expected page ranks."""
 import inspect
 import json
 import os
@@ -27,7 +29,9 @@ def main():
         t = time.perf_counter()
         idx.refresh(Store("b", store), full=True)
         print("index built in", round(time.perf_counter() - t, 1), "s")
-    qs = json.loads((store / "queries.json").read_text())
+    qs = [q if isinstance(q, list) else [q, None]
+          for q in json.loads(Path(os.environ.get("QUERIES") or store / "queries.json").read_text())]
+    expected = all(q[1] for q in qs)
     timed = "timing" in inspect.signature(idx.search).parameters
     phases = []
 
@@ -42,7 +46,7 @@ def main():
     phases.clear()
     seq = [one(q) for q in qs]
     print("1 at a time:", stats([m for m, _ in seq]),
-          " top1", sum(r == 1 for _, r in seq), "top10", sum(r <= 10 for _, r in seq))
+          f" top1 {sum(r == 1 for _, r in seq)} top10 {sum(r <= 10 for _, r in seq)}" if expected else "")
     for k in sorted({k for p in phases for k in p}):
         print(f"   {k:9}", stats([p.get(k, 0) for p in phases]))
     n = int(sys.argv[4]) if len(sys.argv) > 4 else 8

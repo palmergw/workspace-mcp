@@ -131,8 +131,9 @@ def test_stale_revision_refused_without_echoing_the_current_one(env):
     svc, ws = env["svc"], env["ws"]
     old = rev(ws, "notes/traefik.md")
     svc.t_edit(OWNER, "ws", "notes/traefik.md", "host-a", "host-b", old)
-    with pytest.raises(StoreError, match=r"changed since you read it \(changed by owner\)\. Read it again") as e:
-        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", old)
+    with pytest.raises(StoreError, match=r"changed since you read it \(changed by owner\), and the change overlaps "
+                                         r"the text you are changing\. Read it again") as e:
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Running on host-a", "Runs on host-a", old)
     assert rev(ws, "notes/traefik.md") not in str(e.value)
     with pytest.raises(StoreError, match="changed since you read it"):
         svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", "PLACEHOLDER")
@@ -146,7 +147,153 @@ def test_change_by_another_writer_is_seen_before_the_check(env):
     sh("git", "commit", "-qam", "other writer", cwd=seed)
     sh("git", "push", "-q", "origin", "main", cwd=seed)
     with pytest.raises(StoreError, match="changed since you read it"):
-        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", old)
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Running on host-a", "Runs on host-a", old)
+    r = svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", old)    # elsewhere: merged
+    assert "merged" in r and "elsewhere" in ws.read_raw("notes/traefik.md")[0]
+
+
+def test_edits_to_other_parts_of_a_page_merge_instead_of_being_refused(env):
+    """The revision is the whole page's; an edit whose lines nobody else touched since is merged (lines= still
+    means the lines the caller read). Edits from many agents at once, to their own sections, each land first time."""
+    svc, ws = env["svc"], env["ws"]
+    page = "# Board\n\n" + "".join(f"## Team {i}\n\nstatus: open\n\n" for i in range(8))
+    svc.t_create(OWNER, "ws", "notes/board.md", page)
+    r0 = rev(ws, "notes/board.md")
+    errors = []
+
+    def one(i):
+        try:
+            svc.t_edit(Identity(f"agent-{i}", "pytest"), "ws", "notes/board.md", "status: open",
+                       f"status: done by {i}", r0, heading=f"Team {i}")
+        except StoreError as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    text = ws.read_raw("notes/board.md")[0]
+    assert not errors and all(f"status: done by {i}" in text for i in range(8)) and "open" not in text
+    r1 = svc.t_read(AGENT, "ws", "notes/board.md")["revision"]
+    svc.t_edit(OWNER, "ws", "notes/board.md", "# Board", "# Board (week 50)", r1)
+    r = svc.t_edit(AGENT, "ws", "notes/board.md", "done by 7", "closed", r1, lines="31-33")   # lines as read
+    assert r["merged"].startswith("others changed this page") and "# Board (week 50)" in ws.read_raw(
+        "notes/board.md")[0] and "status: closed" in ws.read_raw("notes/board.md")[0]
+    with pytest.raises(StoreError, match="overlaps the text you are changing"):
+        svc.t_edit(AGENT, "ws", "notes/board.md", "status: open", "status: held", r0, heading="Team 6")
+    with pytest.raises(StoreError, match="changed since you read it"):
+        svc.t_edit(AGENT, "ws", "notes/board.md", "x", "y", "0" * 40)              # not a past revision
+
+
+def test_merge_refuses_overlaps_and_lines_added_at_one_spot():
+    from workspace.store import merge_text
+    base = b"# Log\n\n- a\n\n## Notes\n\nx\n"
+    assert merge_text(base.replace(b"x", b"y"), base, base.replace(b"- a", b"- A")) == \
+        base.replace(b"x", b"y").replace(b"- a", b"- A")                                  # apart: merged
+    assert merge_text(base + b"- b\n", base, base + b"- b\n") == base + b"- b\n"          # the same change once
+    assert merge_text(base.replace(b"- a", b"- A"), base, base.replace(b"- a", b"- aa")) is None   # same line
+    assert merge_text(base + b"- b\n", base, base + b"- c\n") is None                    # added at one spot
+    crlf = base.replace(b"\n", b"\r\n")
+    assert merge_text(crlf.replace(b"x", b"y"), crlf, crlf.replace(b"- a", b"- A")) == \
+        crlf.replace(b"x", b"y").replace(b"- a", b"- A")
+
+
+def test_entries_added_at_one_spot_by_edit_conflict_and_append_does_not(env):
+    """Two agents adding lines at the same spot with edit: the second is refused (it may contradict the first);
+    append is the way to add to a log."""
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(OWNER, "ws", "notes/elog.md", "# Log\n\n- start\n")
+    r0 = rev(ws, "notes/elog.md")
+    svc.t_edit(AGENT, "ws", "notes/elog.md", "- start", "- start\n- e1", r0)
+    with pytest.raises(StoreError, match="overlaps the text you are changing"):
+        svc.t_edit(OWNER, "ws", "notes/elog.md", "- start", "- start\n- e2", r0)
+    svc.t_edit(OWNER, "ws", "notes/elog.md", append="- e2")
+    assert ws.read_raw("notes/elog.md")[0] == "# Log\n\n- start\n- e1\n- e2\n"
+
+
+def test_append_adds_lines_without_a_revision_and_never_conflicts(env):
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(OWNER, "ws", "notes/log.md", "# Log\n\n## Entries\n\n- one\n\n### Old\n\n- zero\n\n## Next\n\nx\n")
+    errors = []
+
+    def one(i):
+        try:
+            svc.t_edit(Identity(f"agent-{i}", "pytest"), "ws", "notes/log.md", append=f"- entry {i}")
+        except StoreError as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    text = ws.read_raw("notes/log.md")[0]
+    assert not errors and all(text.count(f"- entry {i}\n") == 1 for i in range(8))
+    assert text.startswith("# Log") and text.index("x\n") < text.index("- entry") and text.endswith("\n")
+    r = svc.t_edit(AGENT, "ws", "notes/log.md", append="- two", heading="Entries")     # after its sub-sections
+    assert "- zero\n- two\n\n## Next" in ws.read_raw("notes/log.md")[0] and r["revision"]
+    svc.t_edit(AGENT, "ws", "notes/log.md", append="\nA new paragraph.", heading="Next")
+    assert "\nx\n- entry" in text and ws.read_raw("notes/log.md")[0].endswith("\n\nA new paragraph.\n")
+    (env["seed"]).joinpath("notes").mkdir(exist_ok=True)
+    push_owner_change(env, {"notes/crlf.md": "# Win\r\n\r\n- a\r\n"})
+    svc.t_edit(AGENT, "ws", "notes/crlf.md", append="- b")
+    assert (ws.path / "notes/crlf.md").read_bytes() == b"# Win\r\n\r\n- a\r\n- b\r\n"
+    for bad in ({"old": "x", "new": "y"}, {"lines": "1-2"}, {"propose": True}):
+        with pytest.raises(StoreError, match="append"):
+            svc.t_edit(AGENT, "ws", "notes/log.md", append="- c", **bad)
+    with pytest.raises(StoreError, match="no file"):
+        svc.t_edit(AGENT, "ws", "notes/none.md", append="- c")
+    with pytest.raises(StoreError, match="give the revision"):
+        svc.t_edit(AGENT, "ws", "notes/log.md", "x", "y")
+
+
+def test_reads_do_not_wait_for_a_write_in_progress(env):
+    """A write holds the store lock through its fetch and push; a read serves the last pushed commit meanwhile,
+    and sees a write as soon as it returns."""
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto 2", rev(ws, "notes/mqtt.md"))
+    got = svc.t_read(AGENT, "ws", "notes/mqtt.md")
+    assert got["revision"] == r["revision"] and "Mosquitto 2" in got["text"]
+    held, release = threading.Event(), threading.Event()
+
+    def writer():
+        with ws.lock:
+            (ws.path / "notes/mqtt.md").write_text("half-written\n")      # what a write's tree looks like mid-way
+            held.set()
+            release.wait(10)
+            ws.git("checkout", "--", "notes/mqtt.md")
+    t = threading.Thread(target=writer)
+    t.start()
+    held.wait(5)
+    t0 = time.monotonic()
+    got = svc.t_read(AGENT, "ws", "notes/mqtt.md", heading="Status")
+    assert time.monotonic() - t0 < 2 and got["revision"] == r["revision"] and "half-written" not in got["text"]
+    with pytest.raises(StoreError, match="no file"):
+        svc.t_read(AGENT, "ws", "notes/nothing.md")
+    release.set()
+    t.join()
+
+
+def test_a_write_pushes_without_fetching_first(env, monkeypatch):
+    import workspace.store as st
+    svc, ws = env["svc"], env["ws"]
+    calls, real = [], st.subprocess.run
+    def spy(cmd, *a, **kw):
+        calls.extend(x for x in ("fetch", "push") if x in cmd)
+        return real(cmd, *a, **kw)
+    monkeypatch.setattr(st.subprocess, "run", spy)
+    svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto 2", rev(ws, "notes/mqtt.md"))
+    svc.t_create(AGENT, "ws", "notes/fresh.md", "# Fresh\n")
+    svc.t_edit(AGENT, "ws", "notes/fresh.md", append="more")
+    assert calls == ["push", "push", "push"]
+
+
+def test_a_missing_page_suggests_the_path_meant_and_says_when_it_last_synced(env):
+    svc, ws = env["svc"], env["ws"]
+    with pytest.raises(StoreError, match=r"no file 'traefik.md' in store ws\. Did you mean 'notes/traefik.md'\? "
+                                         r"\(this instance last synced from the remote \d+ s ago"):
+        svc.t_read(AGENT, "ws", "traefik.md")
+    with pytest.raises(StoreError, match=r"Did you mean 'notes/mqtt.md'"):
+        svc.t_edit(AGENT, "ws", "MQTT.md", "a", "b", "0" * 40)
+    with pytest.raises(StoreError, match=r"no file 'notes/zzz.md' in store ws \(this instance"):
+        svc.t_read(AGENT, "ws", "notes/zzz.md")
+    with pytest.raises(StoreError, match=r"no file 'a2.md' in store docs$"):           # no remote: no sync
+        svc.t_read(AGENT, "docs", "a2.md")
 
 
 def test_own_run_may_edit_from_a_revision_it_made_stale(env):
@@ -160,10 +307,10 @@ def test_own_run_may_edit_from_a_revision_it_made_stale(env):
     assert "host-b" in text and "docker compose restart" in text
     with pytest.raises(StoreError, match="found 0 times"):              # old text must still match
         svc.t_edit(me, "ws", "notes/traefik.md", "host-a", "x", r0)
-    with pytest.raises(StoreError, match="changed since"):              # no run: no exception
-        svc.t_edit(dataclasses.replace(me, run=""), "ws", "notes/traefik.md", "Renewal fails", "Fails", r0)
-    svc.t_edit(OWNER, "ws", "notes/traefik.md", "Gotchas", "Gotchas and fixes", rev(ws, "notes/traefik.md"))
-    with pytest.raises(StoreError, match=r"changed by owner"):           # someone else in between: re-read
+    with pytest.raises(StoreError, match="changed since"):              # no run: an overlap is refused
+        svc.t_edit(dataclasses.replace(me, run=""), "ws", "notes/traefik.md", "Running on host-a", "On host-a", r0)
+    svc.t_edit(OWNER, "ws", "notes/traefik.md", "Renewal fails", "It fails", rev(ws, "notes/traefik.md"))
+    with pytest.raises(StoreError, match=r"changed by owner"):           # someone else in between, same line
         svc.t_edit(me, "ws", "notes/traefik.md", "Renewal fails", "Fails", r0)
 
 
@@ -501,16 +648,22 @@ def test_push_error_detail_prefers_the_servers_reason_and_cuts_at_a_word():
 def test_push_failures_tell_the_agent_whether_to_retry(env):
     """Only a race is worth retrying; anything else is the operator's to fix, and /healthz says so."""
     svc, ws, bare = env["svc"], env["ws"], env["bare"]
-    # race: another writer pushes between the service's pull and its push
+    # race: another writer pushed since the service last fetched; the service fetches and writes again
     real_pull = ws.pull
     sh("git", "pull", "-q", "origin", "main", cwd=env["seed"])
     (env["seed"] / "notes/other.md").write_text("# Other\n")
     commit_all(env["seed"]); sh("git", "push", "-q", "origin", "main", cwd=env["seed"])
+    svc.t_create(AGENT, "ws", "notes/a.md", "# A\n")
+    assert ws.health["push_races"] == 1 and (ws.path / "notes/other.md").is_file()
+    # a race that keeps happening is refused, with what to do
+    sh("git", "pull", "-q", "origin", "main", cwd=env["seed"])
+    (env["seed"] / "notes/other2.md").write_text("# Other\n")
+    commit_all(env["seed"]); sh("git", "push", "-q", "origin", "main", cwd=env["seed"])
     ws.pull = lambda: False
     with pytest.raises(StoreError, match=r"another writer changed the store first.*Re-read the file and redo"):
-        svc.t_create(AGENT, "ws", "notes/a.md", "# A\n")
+        svc.t_create(AGENT, "ws", "notes/b.md", "# B\n")
     ws.pull = real_pull
-    assert svc.health()[0] and ws.health["push_races"] == 1
+    assert svc.health()[0] and ws.health["push_races"] == 7
     # permission: the remote refuses (a server-side hook stands in for a branch rule)
     hook = bare / "hooks" / "pre-receive"
     hook.write_text("#!/bin/sh\necho 'branch is protected' >&2\nexit 1\n"); hook.chmod(0o755)
@@ -641,6 +794,7 @@ def test_every_remote_git_call_uses_the_store_key(env, monkeypatch):
         return real(cmd, *a, **kw)
     monkeypatch.setattr(st.subprocess, "run", spy)
     svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto 2", rev(ws, "notes/mqtt.md"))
+    svc.sync_all()
     assert {c for c, _ in seen} >= {"fetch", "push"} and all(k == ws.ssh_command for _, k in seen), seen
 
 
@@ -669,8 +823,9 @@ def test_revert_session(env):
 
 
 def test_concurrent_writers_on_one_repo(env, tmp_path):
-    """Two service instances on one repo (what running two replicas would do): every write either lands or is
-    refused cleanly, and none is lost or doubled."""
+    """Two service instances on one repo (what running two replicas would do): every write lands or is refused
+    cleanly (a lost push race is fetched and redone inside the service, a few times), and none is lost or
+    doubled."""
     svc1, bare = env["svc"], env["bare"]
     ws2 = Store("ws", tmp_path / "svc2" / "ws", str(bare))
     ws2.ensure_clone()
@@ -684,16 +839,15 @@ def test_concurrent_writers_on_one_repo(env, tmp_path):
                 svc.t_create(Identity(f"agent-{tag}", "pytest"), "ws", f"notes/{tag}-{i}.md", f"# {tag} {i}\n")
                 done.append(f"{tag}-{i}")
             except StoreError as e:
-                assert "push refused" in str(e) or "already exists" in str(e), e
+                assert "push refused" in str(e), e
                 refused.append(f"{tag}-{i}")
     threads = [threading.Thread(target=worker, args=(s, t)) for s, t in ((svc1, "a"), (svc2, "b"), (svc1, "c"))]
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert not svc1.stores["ws"].health.get("push_failed") and not ws2.health.get("push_failed")  # races aren't failures
-    assert svc1.stores["ws"].health.get("push_races", 0) + ws2.health.get("push_races", 0) == len(refused)
     subjects = [s for s in remote_log(bare, "%s") if s.startswith("Create")]
     assert sorted(subjects) == sorted(f"Create notes/{d}.md" for d in done)
-    assert len(done) + len(refused) == 12 and len(done) >= 8
+    assert len(done) + len(refused) == 12 and len(done) >= 10
 
 
 # ---- search --------------------------------------------------------------------------------------------------
@@ -1612,12 +1766,16 @@ def test_mcp_over_http(env, mode, caplog):
             bad = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old": "listens on 1883/tcp",
                                              "new": "x", "revision": rv})
             assert bad.is_error and "changed since you read it" in bad.content[0].text
+            ap = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "append": "- checked"})
+            assert not ap.is_error and json.loads(ap.content[0].text)["revision"], ap.content
             bad = await s.call_tool("edit", {"store": "ws", "path": "handbook/rules.md", "old": "x", "new": "y",
                                              "revision": rv})
             assert bad.is_error and "protected" in bad.content[0].text
     asyncio.run(go())
     log_ = remote_log(env["bare"], "%an|%(trailers:key=Client,valueonly,separator=%x2c)|"
                       "%(trailers:key=Session,valueonly,separator=%x2c)|R:%(trailers:key=Run,valueonly,separator=%x2c)")
+    assert log_[0].split("|")[1] == f"probe-{mode}"      # the append
+    log_ = log_[1:]
     assert log_[0].startswith("owner|pytest|")
     author, client, session, _ = log_[1].split("|")
     assert client == f"probe-{mode}"
@@ -1627,7 +1785,8 @@ def test_mcp_over_http(env, mode, caplog):
         assert author == "agent-test" and re.fullmatch(r"agent-run-1~[0-9a-f]{6}", runs[1]) and runs[0] == ""
     else:
         assert author == "alice@corp.example" and runs == ["gw-run-1", "gw-run-1"]   # gateway header used as is
-        assert remote_log(env["bare"], "%ae|%(trailers:key=Via,valueonly)")[1] == "alice@corp.example|gw"
+        via = [x for x in remote_log(env["bare"], "%ae|%(trailers:key=Via,valueonly)") if x.strip()]
+        assert via[0] == via[2] == "alice@corp.example|gw" and via[1].startswith("owner@")
     lines = [json.loads(r.getMessage()) for r in caplog.records if r.name == "workspace-mcp.audit"]
     edits = [l for l in lines if l["tool"] == "edit"]
     assert edits[0]["ok"] and edits[0]["store"] == "ws" and edits[0]["path"] == "notes/mqtt.md" and edits[0]["commit"]

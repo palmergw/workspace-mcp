@@ -13,7 +13,7 @@ No MCP code here; server.py wraps this.
 from __future__ import annotations
 
 import base64, collections, contextlib, fnmatch, hashlib, logging, json, math, multiprocessing, os, re, secrets, \
-    shutil, sqlite3, subprocess, tempfile, threading, time, urllib.parse
+    random, shutil, sqlite3, subprocess, tempfile, threading, time, urllib.parse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -45,6 +45,14 @@ log = logging.getLogger("workspace")
 
 class StoreError(Exception):
     """A refusal the caller can act on; the message says what to do."""
+
+
+class Stale(StoreError):
+    """The page isn't what the caller read, or isn't there: the clone may be behind the remote."""
+
+
+class PushRace(StoreError):
+    """Another writer pushed first: fetch and redo the write on top of theirs."""
 
 
 @dataclass
@@ -365,6 +373,7 @@ class Store:
     health: dict = field(default_factory=dict)   # last sync / push outcomes, for /healthz and /metrics
     open_pr: Callable[[str, str, str, str], str] | None = None  # (head, base, title, body) -> PR URL (GitHub App)
     web_base: str | None = None        # from the registry's web_url: where people view the repo
+    served: str | None = None          # the last commit known to be on the remote: reads come from it, lock-free
 
     def _env(self, extra: dict | None = None) -> dict:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -439,7 +448,8 @@ class Store:
         before = self.head()
         self.git("fetch", "-q", "origin", self.branch, remote=True)
         self.git("reset", "-q", "--hard", f"origin/{self.branch}")   # the service never keeps unpushed work
-        return self.head() != before
+        self.served = self.head()
+        return self.served != before
 
     # ---- manifest & protection ---------------------------------------------------------------
     def manifest(self) -> dict:
@@ -546,9 +556,51 @@ class Store:
     def read_raw(self, path: str) -> tuple[str, str]:
         f = self.safe(path)
         if not f.is_file():
-            raise StoreError(f"no file {path!r} in store {self.name}")
+            raise self.missing(path)
         data = f.read_bytes()
         return data.decode("utf-8"), blob_hash(data)
+
+    def read_served(self, path: str) -> tuple[str, str, str]:
+        """(text, revision, commit) of a page as last pushed or pulled, without the store lock: a write holds the
+        lock through its fetch and push, and its working tree is mid-change until then. A store with no remote
+        (a personal instance on a local clone) reads its working tree, under the lock."""
+        commit = self.served
+        if self.remote and commit:
+            rel = self.rel(path)
+            try:
+                meta = self.git("ls-tree", "-z", commit, "--", rel).split("\0")[0]
+                mode, _, blob = meta.partition("\t")[0].partition(" blob ")
+                if mode not in ("100644", "100755"):
+                    raise self.missing(path)
+                return self.git_bytes("cat-file", "blob", blob).decode("utf-8"), blob, commit
+            except Stale:
+                raise
+            except StoreError:                           # e.g. gc repacking under the reader: read under the lock
+                pass
+        with self.lock:
+            text, rev = self.read_raw(path)
+            return text, rev, self.head()
+
+    def missing(self, path: str) -> Stale:
+        """No such page: suggest pages the caller may have meant (a path relative to a folder, or the same name
+        elsewhere), and say when the clone last caught up with the remote."""
+        want = str(path).strip().lstrip("/")
+        name = want.rsplit("/", 1)[-1].lower()
+        try:
+            paths = (self.git("ls-tree", "-r", "-z", "--name-only", self.served).split("\0") if self.remote
+                     and self.served else self.files())
+        except StoreError:
+            paths = []
+        near = [p for p in paths if p.endswith("/" + want)] or \
+            [p for p in paths if p.rsplit("/", 1)[-1].lower() == name and p != want]
+        msg = f"no file {want!r} in store {self.name}"
+        if near:
+            msg += f". Did you mean {' or '.join(repr(p) for p in near[:3])}?"
+        synced = self.health.get("sync_ok") if self.remote else None
+        if synced:
+            msg += (f" (this instance last synced from the remote {int(time.time() - synced)} s ago: a page "
+                    f"another writer added since then appears after the next sync)")
+        return Stale(msg)
 
     # ---- writes ------------------------------------------------------------------------------
     @staticmethod
@@ -581,7 +633,34 @@ class Store:
                 self.git("reset", "-q", "--hard", f"origin/{self.branch}")
                 raise self.push_error(r.stderr)
             self.health["push_ok"] = time.time()
+            self.served = commit
         return commit
+
+    def _attempts(self, write: Callable[[], dict], fetch_first: bool = False, tries: int = 6) -> dict:
+        """Run a write (check, change, commit, push) under the lock against the local clone, without fetching
+        first. If another writer pushed first, fetch and run it again on top of theirs, so changes to other pages
+        (or other parts of the page) don't come back as refusals. A page that looks changed or missing is checked
+        against the remote once before the caller is told."""
+        fresh = fetch_first or not self.remote
+        if fetch_first:
+            self.pull()
+        last: StoreError | None = None
+        for n in range(tries):
+            try:
+                return write()
+            except PushRace as e:
+                last = e
+                if n == tries - 1:
+                    break
+                # Back off at random before fetching: a writer that pushes back to back would otherwise win
+                # every race against one that must fetch first (another instance, or a person's push).
+                time.sleep(random.uniform(0, 0.1 * 2 ** n))
+            except Stale:
+                if fresh:
+                    raise
+            self.pull()
+            fresh = True
+        raise last or StoreError("write failed")
 
     def push_error(self, stderr: str, what: str = "nothing was saved") -> StoreError:
         """Record a failed push and say what the agent should do: re-read and redo after a race; otherwise stop,
@@ -589,7 +668,7 @@ class Store:
         reason, meaning = push_failure(stderr)
         if reason == "race":
             self.health["push_races"] = self.health.get("push_races", 0) + 1        # another writer won: benign
-            return StoreError(f"push refused: {meaning}; {what}. Re-read the file and redo the change.")
+            return PushRace(f"push refused: {meaning}; {what}. Re-read the file and redo the change.")
         self.health.update(push_failed=time.time(), push_reason=reason, push_error=git_cause(stderr))
         return StoreError(f"the service can't write to store {self.name}: {meaning} ({reason}); {what}. Retrying "
                           f"won't help. Tell the user that the service's operator must fix it (its /status shows "
@@ -598,9 +677,9 @@ class Store:
     def _blob_at(self, commit: str, rel: str) -> str:
         return self.git("rev-parse", "-q", "--verify", f"{commit}:{rel}", check=False).strip()
 
-    def stale_error(self, rel: str, expected: str) -> StoreError:
+    def stale_error(self, rel: str, expected: str, overlap: bool = False) -> Stale:
         """The current revision is not echoed: the agent must read the file again, so a passing check means it
-        saw the current text."""
+        saw the current text. (An edit whose text nobody else touched is merged instead: see edit.)"""
         who = []
         try:
             for c in self.history(rel, limit=10):
@@ -611,8 +690,19 @@ class Store:
         except StoreError:
             pass
         by = f" (changed by {', '.join(who[:3])})" if who else ""
-        return StoreError(f"{rel} changed since you read it{by}. Read it again (the section you are changing is "
-                          f"enough) and redo the edit with the revision that read returns.")
+        what = ", and the change overlaps the text you are changing" if overlap else ""
+        return Stale(f"{rel} changed since you read it{by}{what}. Read it again (the section you are changing is "
+                     f"enough) and redo the edit with the revision that read returns.")
+
+    def past_version(self, rel: str, revision: str, depth: int = 500) -> bytes | None:
+        """The page's text at `revision`, if that was its content at one of its last `depth` commits."""
+        if not re.fullmatch(r"[0-9a-f]{40}", revision or "") or not revision.strip("0"):
+            return None                                  # all zeros: git's "no file" in a creation
+        raw = self.git("log", "--no-abbrev", "--raw", "--no-renames", "--format=", "-n", str(depth), "--", rel,
+                       check=False)
+        if not any(revision in line.split("\t")[0].split()[2:4] for line in raw.splitlines() if line.startswith(":")):
+            return None
+        return self.git_bytes("cat-file", "blob", revision)
 
     def own_run_since(self, rel: str, revision: str, who: Identity, depth: int = 50) -> bool:
         """True if `revision` was this file's content at some commit and every later commit to the file belongs
@@ -636,7 +726,7 @@ class Store:
             raise StoreError(f"{rel} already exists; read it and use edit")
         if not must_not_exist:
             if not exists:
-                raise StoreError(f"no file {rel!r} in store {self.name}")
+                raise self.missing(rel)
             old_bytes = f.read_bytes()
             old = old_bytes.decode("utf-8", "replace")
             if blob_hash(old_bytes) != expected:
@@ -816,51 +906,53 @@ class Store:
         rel = self.rel(path)
         self.require_write(rel)
         with self.lock:
-            self.pull()
-            return self._write_locked(who, rel, text, expected, message, must_not_exist, review)
+            return self._attempts(lambda: self._write_locked(who, rel, text, expected, message, must_not_exist,
+                                                             review))
 
     def create_many(self, who: Identity, files: list[dict], review: str | None = None) -> dict:
         """Create many pages as one commit and one push (an import). A page that can't be created (bad or
         protected path, already there, looks like a secret, named twice) is listed in `refused` with the reason;
         the rest are created. Nothing is created if none can be."""
         self.require_write()
-        created, refused, seen = [], [], set()
         with self.lock:
-            self.pull()
-            m = self.manifest()
-            for f in files:
-                path, content = str(f.get("path") or ""), f.get("content")
-                try:
-                    rel = self.rel(path)
-                    if self.is_protected(rel, m):
-                        raise StoreError(f"{rel} is protected: propose it with a single create and propose=true")
-                    if rel in seen:
-                        raise StoreError("named twice in this call")
-                    if (self.path / rel).exists():
-                        raise StoreError(f"{rel} already exists; read it and use edit")
-                    if not isinstance(content, str):
-                        raise StoreError("content is missing")
-                    content = content if content.endswith("\n") else content + "\n"
-                    self._scan(content, "")
-                except StoreError as e:
-                    refused.append({"path": path, "error": str(e)})
-                    continue
-                seen.add(rel)
-                created.append((rel, content))
-            if not created:
-                raise StoreError("nothing created: " + "; ".join(f"{r['path']}: {r['error']}" for r in refused[:5]))
+            return self._attempts(lambda: self._create_many_locked(who, files, review))
+
+    def _create_many_locked(self, who: Identity, files: list[dict], review: str | None) -> dict:
+        created, refused, seen = [], [], set()
+        m = self.manifest()
+        for f in files:
+            path, content = str(f.get("path") or ""), f.get("content")
             try:
-                for rel, content in created:
-                    (self.path / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (self.path / rel).write_bytes(content.encode())
-                self.git("add", "--", *[rel for rel, _ in created])
-                note = self.review_note(review)
-                commit = self._commit(who, f"Create {len(created)} pages",
-                                      f"\nReview-Requested: {note}" if note else "")
-            except StoreError:
-                self.git("reset", "-q", "--hard", f"origin/{self.branch}" if self.remote else "HEAD", check=False)
-                self.git("clean", "-q", "-fd", "--", *[rel for rel, _ in created], check=False)
-                raise
+                rel = self.rel(path)
+                if self.is_protected(rel, m):
+                    raise StoreError(f"{rel} is protected: propose it with a single create and propose=true")
+                if rel in seen:
+                    raise StoreError("named twice in this call")
+                if (self.path / rel).exists():
+                    raise StoreError(f"{rel} already exists; read it and use edit")
+                if not isinstance(content, str):
+                    raise StoreError("content is missing")
+                content = content if content.endswith("\n") else content + "\n"
+                self._scan(content, "")
+            except StoreError as e:
+                refused.append({"path": path, "error": str(e)})
+                continue
+            seen.add(rel)
+            created.append((rel, content))
+        if not created:
+            raise StoreError("nothing created: " + "; ".join(f"{r['path']}: {r['error']}" for r in refused[:5]))
+        try:
+            for rel, content in created:
+                (self.path / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.path / rel).write_bytes(content.encode())
+            self.git("add", "--", *[rel for rel, _ in created])
+            note = self.review_note(review)
+            commit = self._commit(who, f"Create {len(created)} pages",
+                                  f"\nReview-Requested: {note}" if note else "")
+        except StoreError:
+            self.git("reset", "-q", "--hard", f"origin/{self.branch}" if self.remote else "HEAD", check=False)
+            self.git("clean", "-q", "-fd", "--", *[rel for rel, _ in created], check=False)
+            raise
         return {"commit": commit[:12], "created": [{"path": rel, "revision": blob_hash(c.encode())}
                                                    for rel, c in created],
                 "refused": refused, **self.commit_url(commit)}
@@ -913,12 +1005,14 @@ class Store:
         """Close a review request: an empty commit with a Reviewed: trailer records who and when."""
         self.require_write()
         with self.lock:
-            self.pull()
-            if key not in {r["key"] for r in self.reviews()}:
-                raise StoreError(f"no open review request {key!r}; `reviews` lists them by key (the run ID, or the "
-                                 f"commit without one)")
-            commit = self._commit(replace(who, run=""), f"Review done: {key}", f"\nReviewed: {key}",
-                                  allow_empty=True)
+            return self._attempts(lambda: self._review_done_locked(who, key), fetch_first=True)
+
+    def _review_done_locked(self, who: Identity, key: str) -> dict:
+        if key not in {r["key"] for r in self.reviews()}:
+            raise StoreError(f"no open review request {key!r}; `reviews` lists them by key (the run ID, or the "
+                             f"commit without one)")
+        commit = self._commit(replace(who, run=""), f"Review done: {key}", f"\nReviewed: {key}",
+                              allow_empty=True)
         return {"key": key, "commit": commit[:12], "reviewed_by": who.name}
 
     def proposals(self) -> list[dict]:
@@ -952,17 +1046,47 @@ class Store:
         if not edits:
             raise StoreError("no edits: give old and new, or edits=[{old, new}, ...]")
         with self.lock:
-            self.pull()
-            text, current = self.read_raw(rel)
-            if current != revision and not self.own_run_since(rel, revision, who):
+            return self._attempts(lambda: self._edit_locked(who, rel, edits, revision, review))
+
+    def _edit_locked(self, who: Identity, rel: str, edits: list[dict], revision: str, review: str | None) -> dict:
+        """If others changed the page since `revision`, the edits are applied to the page as the caller read it
+        and merged with the current page (git merge-file): refused only when the changes overlap or touch."""
+        text, current = self.read_raw(rel)
+        merged = False
+        if current == revision or self.own_run_since(rel, revision, who):
+            text = apply_edits(text, edits)
+        else:
+            base = self.past_version(rel, revision)
+            if base is None:
                 raise self.stale_error(rel, revision)
-            for i, e in enumerate(edits):
-                try:
-                    text = apply_edit(text, e.get("old"), e.get("new"), e.get("heading"), e.get("lines"))
-                except StoreError as err:
-                    raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
-                                     + (" Nothing was saved." if len(edits) > 1 else "")) from None
-            return self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
+            try:
+                mine = apply_edits(base.decode("utf-8"), edits)
+            except StoreError:                           # not what that revision says: they read a later one
+                raise self.stale_error(rel, revision) from None
+            out = merge_text(text.encode(), base, mine.encode())
+            if out is None:
+                raise self.stale_error(rel, revision, overlap=True)
+            text, merged = out.decode("utf-8"), True
+        r = self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
+        if merged:
+            r["merged"] = ("others changed this page since your revision, in other places: your edit was applied "
+                           "on top of their changes. Read the page again before relying on the rest of it.")
+        return r
+
+    def append(self, who: Identity, path: str, text: str, heading: str | None = None,
+               review: str | None = None) -> dict:
+        """Add lines at the end of the page, or of the section under `heading` (after its sub-sections). Needs
+        no revision and never conflicts: it goes onto the page as it is when the write runs."""
+        rel = self.rel(path)
+        self.require_write(rel)
+        if not (text or "").strip():
+            raise StoreError("append is empty: give the lines to add")
+        with self.lock:
+            def write():
+                page, current = self.read_raw(rel)
+                return self._write_locked(who, rel, append_text(page, text, heading), current,
+                                          f"Append to {rel}" + (f" ({heading})" if heading else ""), review=review)
+            return self._attempts(write)
 
     def history(self, path: str | None = None, author: str | None = None, session: str | None = None,
                 limit: int = 20, run: str | None = None, exact_run: bool = False) -> list[dict]:
@@ -1001,54 +1125,57 @@ class Store:
         if sum(map(bool, (commit, session, since, commits, run))) != 1:
             raise StoreError("give exactly one of commit, commits, run, since or session")
         with self.lock:
-            self.pull()
-            if commit:
-                targets, what = [self._full(commit)], f"commit {commit}"
-            elif commits:
-                wanted = {self._full(c) for c in commits}
-                # Newest first, so each revert applies on top of the next-older one.
-                order = self.git("rev-list", "HEAD").split()
-                missing = wanted - set(order)
-                if missing:
-                    raise StoreError(f"not on main: {', '.join(m[:12] for m in missing)}")
-                targets = [h for h in order if h in wanted]
-                what = f"{len(targets)} commits"
-            elif since:
-                full = self._full(since)
-                if subprocess.run(["git", "-C", str(self.path), "merge-base", "--is-ancestor", full, "HEAD"],
-                                  capture_output=True).returncode:
-                    raise StoreError(f"commit {since!r} is not on main")
-                key = self.git("log", "-1", "--format=%an%x1f%(trailers:key=Client,valueonly)", full).strip()
-                later = self.git("log", "--format=%H%x1f%an%x1f%(trailers:key=Client,valueonly)%x1e",
-                                 f"{full}..HEAD").split("\x1e")
-                targets = [h for h, an, cl in (r.strip("\n").split("\x1f")[:3] for r in later if r.strip())
-                           if f"{an}\x1f{cl.strip()}" == key] + [full]
-                what = f"since {since} ({len(targets)} commits)"
-            else:
-                if run and "~" not in run:
-                    ids = sorted({h["run"] for h in self.history(run=run, limit=500)})
-                    raise StoreError(f"give the run ID, not the label: {', '.join(ids) or 'none found'}")
-                hist = self.history(session=session, run=run, limit=500, exact_run=True)
-                targets = [self.git("rev-parse", h["commit"]).strip() for h in hist]
-                label = f"run {run}" if run else f"session {session}"
-                if not targets:
-                    raise StoreError(f"no commits from {label}")
-                what = f"{label} ({len(targets)} commits)"
-            r = subprocess.run(["git", "-C", str(self.path), "revert", "--no-commit", *targets],
-                               capture_output=True, text=True)
-            if r.returncode:
-                self.git("revert", "--abort", check=False)
-                self.git("reset", "-q", "--hard", "HEAD")
-                raise StoreError("revert conflicts with later edits; nothing was changed. Revert the later commits "
-                                 "first, or edit by hand")
-            touched = [x for x in self.git("diff", "--cached", "--name-only").split("\n") if x]
-            m = self.manifest()
-            blocked = [x for x in touched if self.is_protected(x, m) or not x.endswith(".md")]
-            if blocked:
-                self.git("reset", "-q", "--hard", "HEAD")
-                raise StoreError(f"store {self.name}: the revert would change protected files "
-                                 f"({', '.join(blocked)}); those change only by a reviewed pull request")
-            new = self._commit(replace(who, run=""), f"Revert {what}")  # unlabelled: a revert is not part of the run
+            return self._attempts(lambda: self._revert_locked(who, commit, session, since, commits, run),
+                                  fetch_first=True)
+
+    def _revert_locked(self, who, commit, session, since, commits, run) -> dict:
+        if commit:
+            targets, what = [self._full(commit)], f"commit {commit}"
+        elif commits:
+            wanted = {self._full(c) for c in commits}
+            # Newest first, so each revert applies on top of the next-older one.
+            order = self.git("rev-list", "HEAD").split()
+            missing = wanted - set(order)
+            if missing:
+                raise StoreError(f"not on main: {', '.join(m[:12] for m in missing)}")
+            targets = [h for h in order if h in wanted]
+            what = f"{len(targets)} commits"
+        elif since:
+            full = self._full(since)
+            if subprocess.run(["git", "-C", str(self.path), "merge-base", "--is-ancestor", full, "HEAD"],
+                              capture_output=True).returncode:
+                raise StoreError(f"commit {since!r} is not on main")
+            key = self.git("log", "-1", "--format=%an%x1f%(trailers:key=Client,valueonly)", full).strip()
+            later = self.git("log", "--format=%H%x1f%an%x1f%(trailers:key=Client,valueonly)%x1e",
+                             f"{full}..HEAD").split("\x1e")
+            targets = [h for h, an, cl in (r.strip("\n").split("\x1f")[:3] for r in later if r.strip())
+                       if f"{an}\x1f{cl.strip()}" == key] + [full]
+            what = f"since {since} ({len(targets)} commits)"
+        else:
+            if run and "~" not in run:
+                ids = sorted({h["run"] for h in self.history(run=run, limit=500)})
+                raise StoreError(f"give the run ID, not the label: {', '.join(ids) or 'none found'}")
+            hist = self.history(session=session, run=run, limit=500, exact_run=True)
+            targets = [self.git("rev-parse", h["commit"]).strip() for h in hist]
+            label = f"run {run}" if run else f"session {session}"
+            if not targets:
+                raise StoreError(f"no commits from {label}")
+            what = f"{label} ({len(targets)} commits)"
+        r = subprocess.run(["git", "-C", str(self.path), "revert", "--no-commit", *targets],
+                           capture_output=True, text=True)
+        if r.returncode:
+            self.git("revert", "--abort", check=False)
+            self.git("reset", "-q", "--hard", "HEAD")
+            raise StoreError("revert conflicts with later edits; nothing was changed. Revert the later commits "
+                             "first, or edit by hand")
+        touched = [x for x in self.git("diff", "--cached", "--name-only").split("\n") if x]
+        m = self.manifest()
+        blocked = [x for x in touched if self.is_protected(x, m) or not x.endswith(".md")]
+        if blocked:
+            self.git("reset", "-q", "--hard", "HEAD")
+            raise StoreError(f"store {self.name}: the revert would change protected files "
+                             f"({', '.join(blocked)}); those change only by a reviewed pull request")
+        new = self._commit(replace(who, run=""), f"Revert {what}")  # unlabelled: a revert is not part of the run
         return {"commit": new[:12], "reverted": [t[:12] for t in targets], **self.commit_url(new)}
 
 
@@ -1073,6 +1200,48 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
     scope = scope.replace(old, new, 1)
     parts = ([before] if lo > 1 else []) + [scope] + ([after] if hi < len(rows) else [])
     return "\n".join(parts)
+
+
+def apply_edits(text: str, edits: list[dict]) -> str:
+    """Apply each {old, new, heading?, lines?} in order, each to the text the previous one left."""
+    for i, e in enumerate(edits):
+        try:
+            text = apply_edit(text, e.get("old"), e.get("new"), e.get("heading"), e.get("lines"))
+        except StoreError as err:
+            raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
+                             + (" Nothing was saved." if len(edits) > 1 else "")) from None
+    return text
+
+
+def merge_text(current: bytes, base: bytes, mine: bytes) -> bytes | None:
+    """Three-way merge of a page (git merge-file, bytes both ways): None if the changes overlap or touch,
+    including lines both sides added at the same spot (git can't tell two log entries from two contradictory
+    updates; `append` is for adding to a log)."""
+    with tempfile.TemporaryDirectory(prefix="ws-merge-") as d:
+        names = []
+        for n, data in (("current", current), ("base", base), ("mine", mine)):
+            Path(d, n).write_bytes(data)
+            names.append(str(Path(d, n)))
+        r = subprocess.run(["git", "merge-file", "-p", "-q", *names], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def append_text(text: str, add: str, heading: str | None = None) -> str:
+    """`add` on the lines after the last non-blank line of the page or of the section under `heading`. Start
+    `add` with a blank line to set it apart (a new paragraph); without one it continues a list, table or log."""
+    nl = "\r" if line_endings(text) == "crlf" else ""
+    add = add.replace("\r\n", "\n")
+    lines = ([""] if add.startswith("\n") else []) + add.strip("\n").split("\n")
+    rows = text.split("\n")
+    lo, hi = section_span(text, heading) if heading else (1, len(rows))
+    k = hi - 1
+    while k >= lo and not rows[k].strip():
+        k -= 1
+    if not heading and k == 0 and not rows[0].strip():
+        k = -1                                           # an empty page
+    rows[k + 1:k + 1] = [line + nl for line in lines]
+    out = "\n".join(rows)
+    return out if out.endswith("\n") else out + nl + "\n"
 
 
 # ---- search index -----------------------------------------------------------------------------------------------

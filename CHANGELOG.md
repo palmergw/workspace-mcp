@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+- **Edits to other parts of a page merge instead of being refused.** A page's revision is the hash of the whole
+  page, so any change refused every edit to its other sections: 8 agents editing their own sections of one page
+  needed up to 5 tries each. An edit sent with an out-of-date revision is now applied to the page as the agent read
+  it (so `lines=` and `heading=` mean what it saw) and merged with the current page (three-way, `git merge-file`).
+  It is refused only when a newer change touched the same lines, or lines next to them; lines both sides added
+  at the same spot count, since git can't tell two log entries from two contradictory updates. The result says
+  `merged`. A delete still needs the current revision.
+- **`edit` with `append=`** adds lines at the end of a page, or of a section (`heading=`, after its
+  sub-sections), with no revision: it is never refused for a conflict (protection and the secret scan
+  still apply). Start the text with a blank line for a new paragraph.
+  `revision` is now optional in the schema, and required for everything but `append`. The instructions tell
+  agents to add to logs, lists and tables this way.
+- **Reads don't wait for writes.** `read` took the store lock, which a write holds through its fetch and push.
+  It now serves the last commit the instance pushed or pulled. With a remote 0.75 s away and 8 writers, the worst
+  read went from 12.5 s to 9 ms.
+- **Writes push first.** A write fetched, committed and pushed under the lock. It now commits and pushes, and
+  fetches only when the push is refused; then it redoes the write on top of the remote's new commits (up to 6
+  times, with random backoff), instead of telling the agent to redo it. With a remote 0.75 s away: 8 writers at
+  once, median 3.6 s each (was 7.1 s); two instances with 4 clients each creating pages, 24 of 24 created (2.4.0:
+  12 refused with "push refused"). An agent can still see "push refused" if the other writer wins 6 times running.
+- **A missing page says what was meant:** "Did you mean 'team/incidents.md'?" for a path given relative to its
+  folder, or a page of the same name elsewhere. On a store with a remote, the error says when the instance last
+  synced, since a page written through another instance appears only after the next sync. The operations guide
+  now says to run one writing instance per store.
+- **`bench/writes.py`** measures write contention against a slow remote, as above.
+- **Docs: a search process's memory grows with the index** (about 17 MB with a 100 MB index, 42 MB with a
+  362 MB one), so size the container or `WS_SEARCH_WORKERS` from your own store; the operations guide says how
+  to measure it.
+- **Benchmarks: the generated stores are a relative check.** Real stores and queries cost 2.5 to 5 times more per
+  search; `bench/latency.py` takes `QUERIES=file` with plain query strings, to time a real store.
+
 ## 2.4.0 (2026-12-12)
 
 - **Searches run at once.** Every search ran under the index's one lock on one SQLite connection, so searches
