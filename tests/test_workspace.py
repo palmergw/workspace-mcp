@@ -239,7 +239,7 @@ def test_protected_pages_and_mirrors_refuse_every_caller(env):
         svc.t_create(AGENT, "ws", "handbook/new.md", "x")
     with pytest.raises(StoreError, match="protected"):
         svc.t_delete(AGENT, "ws", "handbook/rules.md", r0)
-    with pytest.raises(StoreError, match="mirror; mirrors are written only by their sync job"):
+    with pytest.raises(StoreError, match=r"mirror \(kind: mirror in store.yaml\); mirrors are written only by their sync job"):
         svc.t_create(AGENT, "docs", "b.md", "x")
     # an owner's change to a protected page can't be undone through the service either
     push_owner_change(env, {"handbook/rules.md": "# Rules\n\nAgents must not loosen these.\n"})
@@ -1599,6 +1599,33 @@ def test_personal_instance_authors_as_git_user(tmp_path, monkeypatch, capsys):
     sh("git", "config", "user.name", "Pat at work", cwd=bare); sh("git", "config", "user.email", "pat@work.example", cwd=bare)
     assert local_author([str(bare)]) == ("Pat at work", "pat@work.example")
     assert local_author([str(tmp_path / "not-a-folder")]) == ("Pat Doe", "pat@example.org")
+
+
+def test_a_read_only_store_says_why(env, tmp_path, monkeypatch, capsys):
+    """A store without store.yaml (the template step skipped) is a mirror; check and writes say so and how to fix it."""
+    import sys
+    from workspace import cli
+    bare = tmp_path / "plain.git"
+    sh("git", "init", "-q", "--bare", "--initial-branch=main", str(bare))
+    seed = tmp_path / "plain-seed"
+    sh("git", "clone", "-q", str(bare), str(seed))
+    (seed / "README.md").write_text("# Notes\n")
+    commit_all(seed, "no template"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
+    monkeypatch.setenv("WS_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
+    monkeypatch.setenv("WS_USER", "pat")
+    with pytest.raises(SystemExit):
+        cli.main(["check", "--write", "--stdio", "--", sys.executable, "-m", "workspace.server", "--stdio",
+                  "--store", f"me={bare}"])
+    out = capsys.readouterr().out
+    assert ("FAIL  me is writable (for --write)  (store me is a mirror: it has no store.yaml, and a store without "
+            "one is a read-only mirror. To make it writable, copy provision/store-template/ into the repo, or add a "
+            "store.yaml with kind: workspace)") in out, out
+    svc = env["svc"]
+    with pytest.raises(StoreError, match=r"store docs is a mirror \(kind: mirror in store.yaml\).*set kind: workspace"):
+        svc.t_create(SOMEONE, "docs", "x.md", "# X\n")
+    assert next(x for x in svc.t_stores(AGENT) if x["store"] == "docs")["read_only"].startswith("store docs is a mirror")
+    assert "read_only" not in next(x for x in svc.t_stores(AGENT) if x["store"] == "ws")
 
 
 def test_stdio_command_forms():

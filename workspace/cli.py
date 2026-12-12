@@ -229,7 +229,7 @@ def cmd_check(a):
             if not a.write:
                 return
             if not st["writable"]:
-                return ok(f"{name} is writable (for --write)", False)
+                return ok(f"{name} is writable (for --write)", False, st.get("read_only") or st.get("error") or "")
             path = f"{a.folder.strip('/')}/check-{time.strftime('%Y%m%d-%H%M%S')}.md"
             err, c1 = await tool("create", {"store": name, "path": path, "run": "deploy-check",
                                             "content": "---\ntitle: Deploy check\n---\n\n# Deploy check\n\nalpha\nbeta\n"})

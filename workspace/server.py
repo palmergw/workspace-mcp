@@ -582,7 +582,9 @@ class Service:
                 out.append({"store": s.name, "error": str(e), "writable": False})
                 continue
             n, size = self.index.stats(s.name)
-            out.append({"store": s.name, "kind": m["kind"], "writer": m.get("writer"), "writable": s.writable(),
+            why = s.read_only_reason(m)
+            out.append({"store": s.name, "kind": m["kind"], "writer": m.get("writer"), "writable": not why,
+                        **({"read_only": why} if why else {}),
                         "archived": s.archived, "default_search": default_search(s, m),
                         "protected": s.protected_prefixes(m), "page_budget_kb": s.budget_bytes() // 1024,
                         "files": n, "bytes": size, "size_class": "large" if n >= self.large_files else "small",

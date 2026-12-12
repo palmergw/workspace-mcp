@@ -8,6 +8,9 @@
   (`line_endings`), and `edit` text quoted with plain newlines matches and keeps the page's CRLF. The index
   schema goes to 6, so the first start rebuilds it and picks up pages indexed without their frontmatter.
   `garden` reports mixed line endings, and reads files as stored. Config files are read as UTF-8 on Windows too.
+- **A read-only store says why.** `check --write`, `create`/`edit`/`delete` and `stores` (`read_only`) give the
+  reason and the fix: no `store.yaml` (copy `provision/store-template/` or add `kind: workspace`), `kind: mirror`,
+  another kind, or archived.
 
 ## 2.2.0 (2026-12-11)
 

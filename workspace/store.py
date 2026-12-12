@@ -416,14 +416,30 @@ class Store:
         return any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in self.protected_prefixes(m))
 
     def writable(self) -> bool:
-        return self.manifest()["kind"] == "workspace" and not self.archived
+        return self.read_only_reason() is None
+
+    def read_only_reason(self, m: dict | None = None) -> str | None:
+        """Why the store can't be written, in words that say how to change it; None if it can."""
+        m = m or self.manifest()
+        if self.archived:
+            return f"store {self.name} is archived and read-only (the registry marks it archived)"
+        if m["kind"] == "workspace":
+            return None
+        if not (self.path / "store.yaml").exists():
+            return (f"store {self.name} is a mirror: it has no store.yaml, and a store without one is a read-only "
+                    f"mirror. To make it writable, copy provision/store-template/ into the repo, or add a "
+                    f"store.yaml with kind: workspace")
+        if m["kind"] == "mirror":
+            return (f"store {self.name} is a mirror (kind: mirror in store.yaml); mirrors are written only by their "
+                    f"sync job. To make it writable, set kind: workspace")
+        return (f"store {self.name} is read-only: store.yaml has kind: {m['kind']!r}, and only kind: workspace "
+                f"is writable")
 
     def require_write(self, rel: str | None = None):
         m = self.manifest()
-        if m["kind"] != "workspace":
-            raise StoreError(f"store {self.name} is a mirror; mirrors are written only by their sync job")
-        if self.archived:
-            raise StoreError(f"store {self.name} is archived and read-only")
+        why = self.read_only_reason(m)
+        if why:
+            raise StoreError(why)
         if rel and self.is_protected(rel, m):
             raise StoreError(f"{rel} is protected in store {self.name}: it changes only by a reviewed pull request. "
                              f"To propose a change, send the same call with propose=true: it opens a pull request "
