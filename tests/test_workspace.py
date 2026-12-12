@@ -1132,6 +1132,61 @@ def serve(svc):
     return server, f"http://127.0.0.1:{port}"
 
 
+def test_first_sync_runs_behind_a_live_listener(env, tmp_path, caplog):
+    """A large store's first sync can take minutes. The listener is up meanwhile: /livez 200, /healthz and /status
+    503 "syncing" with progress, tools say how long to wait; once indexed, everything is served."""
+    import logging
+    gate = threading.Event()
+
+    class SlowStore(Store):
+        def ensure_clone(self):
+            gate.wait(20)
+            super().ensure_clone()
+    big = tmp_path / "big"
+    sh("git", "init", "-q", "-b", "main", str(big))
+    for i in range(600):
+        (big / f"p{i:03d}.md").write_text(f"---\nnumber: S-{i}\n---\n\n# Page {i}\n")
+    commit_all(big)
+    slow = SlowStore("big", tmp_path / "svc-big" / "big", str(big))
+    svc = Service({"big": slow, "ws": env["ws"]}, env["svc"].auth)        # big first: the others need not wait
+    svc.index.CHUNK = 100
+    seen = []
+    svc.index_refresh = svc.index.refresh
+
+    def spy(store, full=False, progress=None):
+        def p(done, total):
+            progress(done, total)
+            if store.name == "big":
+                seen.append((done, total, svc.index.head("big"), svc.status()["stores"]["big"].get("indexed")))
+        return svc.index_refresh(store, full, p if progress else None)
+    svc.index.refresh = spy
+    server, base = serve(svc)
+    t = threading.Thread(target=svc.sync_all)
+    with caplog.at_level(logging.INFO, logger="workspace-mcp"):
+        t.start()
+        deadline = time.time() + 10
+        while not (svc.index.head("ws") and slow.health.get("phase")) and time.time() < deadline:
+            time.sleep(0.05)
+        assert httpx.get(base + "/livez").status_code == 200
+        h = httpx.get(base + "/healthz")
+        assert h.status_code == 503 and h.text.startswith("syncing\nsyncing: big: cloning, "), h.text
+        st = httpx.get(base + "/status")
+        assert st.status_code == 503 and st.json()["phase"] == "syncing" and st.json()["stores"]["big"]["phase"] == "cloning"
+        with pytest.raises(StoreError, match=r"store big is still syncing \(cloning, \d+ s so far\); retry in 30 s"):
+            svc.t_list(AGENT, "big")
+        assert svc.t_search(AGENT, "MQTT", stores=["ws"])                 # a store that is ready is served
+        assert next(x for x in svc.t_stores(AGENT) if x["store"] == "big")["syncing"].startswith("store big is still")
+        gate.set()
+        t.join(30)
+    assert [x[:2] for x in seen] == [(0, 600), (100, 600), (200, 600), (300, 600), (400, 600), (500, 600), (600, 600)]
+    assert all(x[2] is None for x in seen)          # no indexed HEAD until the end: a crash midway rebuilds
+    assert seen[3][3] == 300                         # /status showed the progress
+    assert any("sync big: indexed 600 of 600 files" in r.message for r in caplog.records)
+    assert httpx.get(base + "/healthz").text == "ok" and httpx.get(base + "/status").json()["phase"] == "ready"
+    assert len(svc.t_list(AGENT, "big")) == 600
+    server.should_exit = True
+
+
 def discover(url, token="tok-agent"):
     meta = {"io.modelcontextprotocol/clientInfo": {"name": "pytest", "version": "1"},
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",

@@ -164,14 +164,21 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
 
 ## Monitoring
 
+- **Starting up:** the listener starts at once; the first sync (clone, pull and index every store, in parallel)
+  runs behind it. A large store's first index can take minutes. Until a store's first sync ends, tools on it
+  answer "store X is still syncing (indexing, 4000 of 16000 files); retry in N s", `search` leaves it out, and
+  `stores` lists it as syncing. The log shows progress every 1000 files or 10 s. `cli check` waits for the first
+  sync (`--wait`, 900 s by default). A restart with the data volume kept is quick: the clones and index are reused.
 - **Endpoints:**
-  - `/livez`: the process can start git. Use it for Docker's health check.
-  - `/healthz`: the instance serves at least one store, every store had a good sync within `WS_HEALTH_MAX_AGE`,
+  - `/livez`: the process can start git. Use it for Docker's health check. It answers during the first sync.
+  - `/healthz`: 503 `syncing` with each store's progress while the first sync runs. Then: the instance serves
+    at least one store, every store had a good sync within `WS_HEALTH_MAX_AGE`,
     no store's last push failed, and the registry and caller files loaded within `WS_HEALTH_MAX_AGE`. A push
     failure or an empty instance shows at once; a registry or caller file that stops loading shows only once
     the last good load is older than `WS_HEALTH_MAX_AGE` (5 minutes by default), and until then the last good
     set stays in force. `/status` shows a load error at once. Use `/healthz` for monitoring.
-  - `/status`: JSON per store. `push_reason` says why the last push failed, while it is failing: `ownership`
+  - `/status`: JSON per store; `phase` is `syncing` (with a 503, and per store `phase`, `indexed` and `total`)
+    until the first sync ends, then `ready`. `push_reason` says why the last push failed, while it is failing: `ownership`
     (git's safe.directory check; see the quick start's note on bind mounts), `permission` (credentials, write
     access or a branch rule), `network`, or `other`. A race with another writer is not a failure: the agent is
     told to re-read and redo, and `/metrics` counts it. For every other reason the agent is told not to retry.

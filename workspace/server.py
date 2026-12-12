@@ -238,6 +238,9 @@ class Service:
         self.instructions, self.guidance_status, self.rules_text = BASE_INSTRUCTIONS, {}, {}
         self.first_call_rules: set[str] = set()
         self.on_instructions = None         # set by build_mcp: pushes new text to the MCP server
+        self.first_sync_done = False        # until then /healthz and /status answer 503 "syncing"
+        self.guidance_lock = threading.RLock()
+        self.sync_period = 60
         self.index = Index(index_path)
         self.make_store, self.registry = make_store, registry
         self.registry_health: dict = {}
@@ -283,7 +286,7 @@ class Service:
         the bare label, before any ID comes back; the same label from the same author and client within `window`
         seconds gets the same ID."""
         label = run_label(label)
-        if "~" in label and (label in self.minted or any(s.history(run=label, limit=1) for s in self.stores.values())):
+        if "~" in label and (label in self.minted or any(s.history(run=label, limit=1) for s in self.stores.values() if self.ready(s))):
             return label
         base = label.split("~")[0]
         key = (who.name, who.client, base) if who else None
@@ -303,8 +306,39 @@ class Service:
     def store(self, name: str) -> Store:
         s = self.stores.get(name)
         if not s:
+            if not self.first_sync_done:
+                raise StoreError(f"no store {name!r} yet: the service is starting and still loading its stores; "
+                                 f"retry in 10 s")
             raise StoreError(f"no store {name!r}; stores: {sorted(self.stores)}")
+        if not self.ready(s):
+            raise StoreError(self.not_ready(s))
         return s
+
+    @staticmethod
+    def ready(s: Store) -> bool:
+        """Served once its first sync (clone, pull, index) has succeeded."""
+        return bool(s.health.get("sync_ok"))
+
+    def progress(self, s: Store) -> str:
+        h = s.health
+        if h.get("phase") == "indexing" and h.get("total"):
+            return f"indexing, {h.get('indexed', 0)} of {h['total']} files"
+        return f"{h.get('phase') or 'waiting'}, {int(time.time() - h['phase_at'])} s so far" if h.get("phase_at") \
+            else "waiting"
+
+    def retry_after(self, s: Store) -> int:
+        """A guess at how long the first sync has left, from the indexing rate so far (30 s while cloning)."""
+        h = s.health
+        done, total, t = h.get("indexed", 0), h.get("total", 0), time.time() - h.get("phase_at", time.time())
+        if h.get("phase") == "indexing" and done and total and t > 0:
+            return int(min(600, max(5, (total - done) * t / done)))
+        return 30
+
+    def not_ready(self, s: Store) -> str:
+        if s.health.get("sync_failed") and not s.health.get("phase"):
+            return (f"store {s.name} is not available: its first sync failed ({s.health.get('sync_error')}); the "
+                    f"service retries every {self.sync_period} s. Tell the user if it persists")
+        return f"store {s.name} is still syncing ({self.progress(s)}); retry in {self.retry_after(s)} s"
 
     # ---- sync ----------------------------------------------------------------------------------
     def reload_registry(self):
@@ -352,17 +386,48 @@ class Service:
     def sync_all(self, full: bool = False):
         self.reload_registry()
         self.reload_callers()
-        for s in list(self.stores.values()):
-            try:
-                with s.lock:
-                    s.ensure_clone()
-                    s.pull()
-                    self.index.refresh(s, full=full)
-                s.health.update(sync_ok=time.time(), sync_error="")
-            except Exception as e:   # keep serving the other stores
-                s.health.update(sync_failed=time.time(), sync_error=str(e)[:300])
-                log.error("sync %s: %s", s.name, e)
+        stores = list(self.stores.values())
+        if len(stores) > 1:                 # in parallel: one large store's first sync doesn't hold up the rest
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(min(4, len(stores)), thread_name_prefix="sync") as pool:
+                list(pool.map(lambda s: self._sync_one(s, full), stores))
+        elif stores:
+            self._sync_one(stores[0], full)
         self.refresh_guidance()
+        self.first_sync_done = True
+
+    def _sync_one(self, s: Store, full: bool = False):
+        first = not self.ready(s)
+        try:
+            with s.lock:
+                if first:
+                    s.health.update(phase="cloning" if not (s.path / ".git").exists() else "pulling",
+                                    phase_at=time.time(), indexed=0, total=0)
+                s.ensure_clone()
+                s.pull()
+                if first:
+                    s.health.update(phase="indexing", phase_at=time.time())
+                self.index.refresh(s, full=full, progress=self._progress(s) if first else None)
+            s.health.update(sync_ok=time.time(), sync_error="", phase="")
+            if first:
+                log.info("sync %s: ready (%d files)", s.name, self.index.stats(s.name)[0])
+                self.refresh_guidance()           # its rules reach new clients now, not after every store
+        except Exception as e:   # keep serving the other stores
+            s.health.update(sync_failed=time.time(), sync_error=str(e)[:300], phase="")
+            log.error("sync %s: %s", s.name, e)
+
+    def _progress(self, s: Store, every_s: float = 10, every_n: int = 1000):
+        """Index progress for /status and the log: every_n files or every_s seconds, whichever comes first."""
+        last = {"t": time.monotonic(), "n": 0}
+
+        def report(done: int, total: int):
+            s.health.update(indexed=done, total=total)
+            now = time.monotonic()
+            if total and done and (done - last["n"] >= every_n or now - last["t"] >= every_s or done == total):
+                rate = done / max(0.001, time.time() - s.health["phase_at"])
+                log.info("sync %s: indexed %d of %d files (%.0f/s)", s.name, done, total, rate)
+                last.update(t=now, n=done)
+        return report
 
     def gc_all(self):
         for s in list(self.stores.values()):
@@ -378,8 +443,12 @@ class Service:
     def refresh_guidance(self):
         """Rebuild the instructions from the stores' declarations. New clients get the new text on their next
         initialize or discover; a client already connected keeps what it got."""
+        with self.guidance_lock:
+            self._refresh_guidance()
+
+    def _refresh_guidance(self):
         text, self.guidance_status, self.rules_text, self.first_call_rules = guidance(
-            self.stores, self.must_chars, self.instructions_max, self.rules_delivery, self.instance)
+            {n: s for n, s in self.stores.items() if self.ready(s)}, self.must_chars, self.instructions_max, self.rules_delivery, self.instance)
         if text != self.instructions:
             self.instructions = text
             log.info("instructions rebuilt (%d chars)", len(text))
@@ -395,8 +464,18 @@ class Service:
                     f"the registry filter: entries need `instance: {self.instance}`)")
         return "no stores configured: set WS_REGISTRY or WS_STORES"
 
+    def syncing(self) -> list[str]:
+        """What the first sync is still doing; empty once every store has synced (or failed) once."""
+        if not self.first_sync_done and not self.stores:
+            return ["starting: loading the store list"]
+        return [f"{s.name}: {self.progress(s)}" for s in self.stores.values()
+                if not self.ready(s) and (s.health.get("phase") or not self.first_sync_done)]
+
     def health(self) -> tuple[bool, list[str]]:
         now, problems = time.time(), []
+        syncing = self.syncing()
+        if syncing:
+            return False, ["syncing: " + p for p in syncing]
         if not self.stores and (not self.registry or self.registry_health.get("ok")):
             problems.append(f"no stores served: {self.empty_reason()}")
         for s in self.stores.values():
@@ -417,6 +496,7 @@ class Service:
         now = time.time()
         a = self.auth.describe()      # counts only: /status is open
         out = {"version": VERSION, "instance": self.instance, "uptime_s": int(now - self.started),
+               "phase": "syncing" if self.syncing() else "ready",
                "auth": {"direct": len(a["direct"]), "gateways": len(a["gateways"]), "jwt": bool(a["jwt"]),
                         **({"callers_error": self.callers_health.get("error") or None} if self.callers else {})},
                "instructions_chars": len(self.instructions), "stores": {}}
@@ -430,6 +510,9 @@ class Service:
                 "push_age_s": int(now - h["push_ok"]) if h.get("push_ok") else None,
                 "push_failed": bool(h.get("push_failed", 0) > h.get("push_ok", 0)),
                 "push_reason": h.get("push_reason") if h.get("push_failed", 0) > h.get("push_ok", 0) else None}
+            if not self.ready(s):
+                out["stores"][s.name].update(phase=h.get("phase") or "waiting", indexed=h.get("indexed", 0),
+                                             total=h.get("total", 0))
         if self.registry:
             out["registry"] = {"age_s": int(now - self.registry_health["ok"]) if self.registry_health.get("ok")
                                else None, "error": self.registry_health.get("error") or None}
@@ -482,8 +565,13 @@ class Service:
         return r
 
     def t_stores(self, who: Identity) -> list[dict]:
+        if not self.stores and not self.first_sync_done:
+            raise StoreError("the service is starting and still loading its stores; retry in 10 s")
         out = []
         for s in self.stores.values():
+            if not self.ready(s):
+                out.append({"store": s.name, "syncing": self.not_ready(s), "writable": False})
+                continue
             try:
                 m = s.manifest()
             except StoreError as e:                 # one broken store.yaml must not hide the other stores
@@ -503,15 +591,23 @@ class Service:
             unknown = [n for n in stores if n not in self.stores]
             if unknown:
                 raise StoreError(f"no store {', '.join(map(repr, unknown))}; stores: {sorted(self.stores)}")
+            for n in stores:
+                self.store(n)                       # still syncing: say so rather than miss its pages
             names = list(stores)
         else:
-            names = []
+            names, waiting = [], []
             for n, s in self.stores.items():
+                if not self.ready(s):
+                    waiting.append(s)
+                    continue
                 try:
                     if default_search(s, s.manifest()):
                         names.append(n)
                 except Exception:
                     pass
+            if not names and (waiting or not self.first_sync_done):
+                raise StoreError("; ".join(self.not_ready(s) for s in waiting) if waiting else
+                                 "the service is starting and still loading its stores; retry in 10 s")
         demote = {}
         for n in names:
             try:
@@ -914,10 +1010,13 @@ def asgi(svc: Service, mcp: MCPServer):
                                                status_code=200 if ok else 503)(scope, receive, send)
             if p == "/healthz":
                 ok, problems = svc.health()
-                return await PlainTextResponse("ok" if ok else "unhealthy\n" + "\n".join(problems),
-                                               status_code=200 if ok else 503)(scope, receive, send)
+                head = "ok" if ok else "syncing" if problems[0].startswith("syncing: ") else "unhealthy"
+                return await PlainTextResponse("\n".join([head, *problems]), status_code=200 if ok else 503)(
+                    scope, receive, send)
             if p == "/status":
-                return await JSONResponse(svc.status())(scope, receive, send)
+                st = svc.status()
+                return await JSONResponse(st, status_code=503 if st["phase"] == "syncing" else 200)(
+                    scope, receive, send)
             if p == "/metrics":
                 return await PlainTextResponse(svc.metrics(), media_type="text/plain; version=0.0.4")(
                     scope, receive, send)
@@ -1116,15 +1215,18 @@ def main(argv=None):
         os.environ["WS_STORES"] = ";".join(filter(None, [os.environ.get("WS_STORES", ""), *a.store]))
     lock = single_instance(default_data(a.stdio))
     svc, hosts = from_env(stdio=a.stdio)
-    t0 = time.monotonic()
-    svc.sync_all()
-    log.info("first sync took %.1fs", time.monotonic() - t0)
-    if not svc.stores:
-        log.warning("serving no stores: %s", svc.empty_reason())
-    period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
+    period = svc.sync_period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
     gc_every = float(os.environ.get("WS_GC_HOURS", "24")) * 3600
 
     def loop():
+        # The first sync (clone and index every store) runs here, not before the listener starts: on a large
+        # store it can take minutes, and until it ends /livez answers, /healthz and /status say "syncing", and
+        # a tool on a store still syncing says how long to wait.
+        t0 = time.monotonic()
+        svc.sync_all()
+        log.info("first sync took %.1fs", time.monotonic() - t0)
+        if not svc.stores:
+            log.warning("serving no stores: %s", svc.empty_reason())
         last_gc = time.monotonic()
         while True:
             time.sleep(period)
@@ -1137,11 +1239,11 @@ def main(argv=None):
         log.warning("no callers yet: add a caller file (callers/<name>.yaml) or a token; until then every call is "
                     "refused")
     if a.stdio:
-        log.info("workspace-mcp %s over stdio for %s; stores: %s", VERSION, svc.local_user, sorted(svc.stores))
+        log.info("workspace-mcp %s over stdio for %s; first sync running", VERSION, svc.local_user)
         build_mcp(svc, hosts).run("stdio")
         lock.close()
         return
-    log.info("workspace-mcp %s; stores: %s; auth: %s", VERSION, sorted(svc.stores), svc.auth.describe())
+    log.info("workspace-mcp %s listening on :8080; first sync running; auth: %s", VERSION, svc.auth.describe())
     uvicorn.run(asgi(svc, build_mcp(svc, hosts)), host="0.0.0.0", port=8080, log_level="warning",
                 proxy_headers=True, forwarded_allow_ips="*")
     lock.close()

@@ -1084,8 +1084,14 @@ class Index:
         except yaml.YAMLError:
             return _manifest_defaults({})
 
-    def refresh(self, store: Store, full: bool = False) -> int:
-        """Reindex what changed since the indexed HEAD (or everything). Returns the number of files reindexed."""
+    CHUNK = 250
+
+    def refresh(self, store: Store, full: bool = False, progress: Callable[[int, int], None] | None = None) -> int:
+        """Reindex what changed since the indexed HEAD (or everything). Returns the number of files reindexed.
+        progress(done, total): a store's first index (it isn't served yet). The work is committed in chunks, so
+        searches of the other stores aren't held up for the whole of a large store."""
+        if progress:
+            return self._refresh_chunked(store, full, progress)
         head = store.head()
         with self.mu:
             row = self.db.execute("SELECT head FROM heads WHERE store=?", (store.name,)).fetchone()
@@ -1113,6 +1119,32 @@ class Index:
             fresh = bool(full or not row)
             for rel in changed:
                 self.index_file(store, rel, times.get(rel) or known.get(rel), m, fresh=fresh)
+            self.db.execute("INSERT OR REPLACE INTO heads VALUES(?,?)", (store.name, head))
+            self.db.commit()
+        return len(changed)
+
+    def _refresh_chunked(self, store: Store, full: bool, progress: Callable[[int, int], None]) -> int:
+        head = store.head()
+        with self.mu:
+            row = self.db.execute("SELECT head FROM heads WHERE store=?", (store.name,)).fetchone()
+        if row and row[0] == head and not full:
+            progress(0, 0)
+            return 0
+        if not full and row and store.git("cat-file", "-t", row[0], check=False).strip() == "commit":
+            return self.refresh(store)                    # a small catch-up: one transaction as usual
+        m, times, changed = store.manifest(), self._times(store, None), store.files()
+        with self.mu:                                     # no heads row until the end: a crash midway rebuilds
+            for t in ("heads", "sec", "files", "links"):
+                self.db.execute(f"DELETE FROM {t} WHERE store=?", (store.name,))
+            self.db.commit()
+        progress(0, len(changed))
+        for i in range(0, len(changed), self.CHUNK):
+            with self.mu:
+                for rel in changed[i:i + self.CHUNK]:
+                    self.index_file(store, rel, times.get(rel), m, fresh=True)
+                self.db.commit()
+            progress(min(i + self.CHUNK, len(changed)), len(changed))
+        with self.mu:
             self.db.execute("INSERT OR REPLACE INTO heads VALUES(?,?)", (store.name, head))
             self.db.commit()
         return len(changed)

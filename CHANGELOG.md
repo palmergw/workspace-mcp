@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **The first sync no longer blocks the server.** The listener starts at once and the first sync runs behind
+  it, every store in parallel. Until a store is synced, `/livez` answers 200, `/healthz` and `/status` answer 503
+  `syncing` with progress (files indexed so far), tools on that store say "still syncing, retry in N s", and the
+  log reports progress every 1000 files or 10 s. A first index is committed in chunks, so searches of the other
+  stores aren't held up. `cli check` waits for the first sync (`--wait`).
+
 ## 2.1.1 (2026-12-11)
 
 - **Windows line endings:** the service's clones no longer convert line endings (`core.autocrlf=false`,

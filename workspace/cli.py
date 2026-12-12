@@ -140,8 +140,9 @@ def stdio_command(stdio: str, rest: list[str]) -> list[str]:
     return cmd
 
 
-def http_checks(url: str, ok):
-    """What only the HTTP service has: its health endpoints, and refusing a caller without a credential."""
+def http_checks(url: str, ok, wait: float = 900):
+    """What only the HTTP service has: its health endpoints, and refusing a caller without a credential. A service
+    still on its first sync is waited for (up to `wait` seconds), with its progress shown."""
     import httpx2 as httpx
     base = url.rsplit("/mcp", 1)[0]
     with httpx.Client(timeout=20) as h:
@@ -149,7 +150,13 @@ def http_checks(url: str, ok):
             ok("/livez", h.get(base + "/livez").status_code == 200)
         except httpx.HTTPError as e:
             sys.exit(f"FAIL  cannot reach {base}: {e}")
-        r = h.get(base + "/healthz")
+        r, end, shown = h.get(base + "/healthz"), time.monotonic() + wait, 0.0
+        while r.text.startswith("syncing") and time.monotonic() < end:
+            if time.monotonic() - shown >= 10:
+                print("WAIT  first sync: " + "; ".join(r.text.strip().split("\n")[1:])[:200], flush=True)
+                shown = time.monotonic()
+            time.sleep(2)
+            r = h.get(base + "/healthz")
         ok("/healthz", r.status_code == 200 and r.text.strip() == "ok", r.text.strip()[:160])
         r = h.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                    headers={"Accept": "application/json, text/event-stream"})
@@ -177,7 +184,7 @@ def cmd_check(a):
         tok = os.environ.get("WS_TOKEN") or sys.exit("set WS_TOKEN")
         transport = lambda: streamable_http_client(url, http_client=httpx.AsyncClient(
             headers={"Authorization": f"Bearer {tok}"}, timeout=60))
-        http_checks(url, ok)
+        http_checks(url, ok, a.wait)
 
     async def go():
         async with Client(transport(), client_info=Implementation(name="workspace-check", version="1")) as c:
@@ -190,6 +197,15 @@ def cmd_check(a):
             want = {"stores", "search", "read", "list", "edit", "create", "delete", "history", "revert"}
             ok("tools listed", want <= names, ", ".join(sorted(want - names)))
             err, out = await tool("stores", {})
+            end, shown = time.monotonic() + a.wait, 0.0
+            while time.monotonic() < end and (err and "starting" in err or any(
+                    "syncing" in s for s in (out or {}).get("stores") or [])):
+                if time.monotonic() - shown >= 10:
+                    print("WAIT  first sync: " + (err or "; ".join(s["syncing"] for s in out["stores"]
+                                                                  if "syncing" in s))[:200], flush=True)
+                    shown = time.monotonic()
+                await asyncio.sleep(2)
+                err, out = await tool("stores", {})
             stores = (out or {}).get("stores") or []
             ok("stores", bool(stores), err or f"{len(stores)} store(s)")
             st = next((s for s in stores if s["store"] == a.store), None) if a.store else \
@@ -461,6 +477,8 @@ def main(argv=None):
     p = sub.add_parser("reviews"); p.add_argument("--store", required=True); p.add_argument("--done")
     p.set_defaults(fn=cmd_reviews)
     p = sub.add_parser("check"); p.add_argument("--store"); p.add_argument("--write", action="store_true")
+    p.add_argument("--wait", type=float, default=900, metavar="SECONDS",
+                   help="how long to wait for a service still on its first sync (default 900)")
     p.add_argument("--folder", default="_checks")
     p.add_argument("--stdio", nargs="?", const="", metavar="COMMAND",
                    help="start a personal instance and check it over stdio: --stdio -- CMD ARGS... (or one quoted "
