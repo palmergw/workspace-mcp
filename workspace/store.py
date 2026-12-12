@@ -12,9 +12,11 @@ No MCP code here; server.py wraps this.
 """
 from __future__ import annotations
 
-import base64, fnmatch, hashlib, logging, json, math, os, re, secrets, shutil, sqlite3, subprocess, tempfile, \
-    threading, time, urllib.parse
+import base64, collections, contextlib, fnmatch, hashlib, logging, json, math, multiprocessing, os, re, secrets, \
+    shutil, sqlite3, subprocess, tempfile, threading, time, urllib.parse
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -204,7 +206,7 @@ which who why with would you your""".split())
 
 
 def as_written(word: str) -> str | None:
-    """An FTS5 query (for the unstemmed secx) for a word's inflected forms, which match the word as written,
+    """An FTS5 query (for the unstemmed pgx) for a word's inflected forms, which match the word as written,
     unlike other words that only share its Porter stem: generated -> generate, generated, generates, generating
     (not general); contacts -> contact, contacts, contacted, ...; universe -> not universal. Derived words
     (configure/configuration) don't count as written either. None for a term that isn't one plain word (a
@@ -1075,7 +1077,7 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
 
 # ---- search index -----------------------------------------------------------------------------------------------
 
-SCHEMA_VERSION = "7"            # 7: secx, the unstemmed words; 6: CRLF frontmatter is parsed
+SCHEMA_VERSION = "8"            # 8: pg/pgx, each page's words; 7: secx; 6: CRLF frontmatter is parsed
 
 
 def _date_epoch(value: str, field_name: str) -> int:
@@ -1089,41 +1091,156 @@ class Index:
     """SQLite FTS5 over heading sections of every store, plus per-file metadata. Kept on the volume and keyed by
     each store's indexed HEAD, so a restart reindexes only what changed; delete the file to rebuild from git."""
 
-    def __init__(self, path: str = ":memory:"):
+    READERS = 8              # idle read connections kept (more open while more searches run at once)
+    MMAP = 1 << 30           # readers map the index file (up to this many bytes): a search ~20% faster
+
+    def __init__(self, path: str = ":memory:", workers: int = 0):
+        """workers: search in up to this many processes (started as searches overlap), so searches run at once;
+        0 searches in the calling thread. In one process they would queue: SQLite's allocator and Python each
+        hold a process-wide lock for part of every search. An in-memory index always searches in-process."""
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._readers_only(path, workers if path != ":memory:" else 0)
         self.db = sqlite3.connect(path, check_same_thread=False)
-        self.mu = threading.RLock()
         with self.mu:
             if path != ":memory:":
                 self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
             row = self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
             if not row or row[0] != SCHEMA_VERSION:
-                self.db.executescript("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sec; "
-                                      "DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS secx_words; "
-                                      "DROP TABLE IF EXISTS secx;")
+                self.db.executescript("""DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sec;
+                    DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS secx_words;
+                    DROP TABLE IF EXISTS secx; DROP TABLE IF EXISTS pgx_words; DROP TABLE IF EXISTS pgx;
+                    DROP TABLE IF EXISTS pg;""")
             self.db.executescript("""
-              CREATE TABLE IF NOT EXISTS files(store TEXT, path TEXT, title TEXT, size INT, changed INT,
-                                               revision TEXT, fm TEXT, r0 INT, r1 INT, PRIMARY KEY(store, path));
+              CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, store TEXT, path TEXT, title TEXT, size INT,
+                                               changed INT, revision TEXT, fm TEXT, r0 INT, r1 INT,
+                                               UNIQUE(store, path));
               CREATE VIRTUAL TABLE IF NOT EXISTS sec USING fts5(store UNINDEXED, path, heading, body, meta,
-                                               start UNINDEXED, end UNINDEXED, tokenize='porter unicode61');
-              -- the same sections' words as written (no stemming, no text, no positions: about 5% of the
-              -- index), so search can tell 'generated' from 'general', which share the Porter stem 'gener'
-              CREATE VIRTUAL TABLE IF NOT EXISTS secx USING fts5(path, heading, body, meta, content='',
-                                               detail=none, tokenize='unicode61');
-              CREATE VIRTUAL TABLE IF NOT EXISTS secx_words USING fts5vocab(secx, 'row');
+                                               start UNINDEXED, end UNINDEXED, pid UNINDEXED,
+                                               tokenize='porter unicode61');
+              -- each page's words, once per page (rowid = files.id; no text, no positions): pg by Porter stem,
+              -- pgx as written, so search can tell 'generated' from 'general' (both 'gener'). Together about
+              -- 10% of the index; they answer 'which pages have this word' without visiting sections.
+              CREATE VIRTUAL TABLE IF NOT EXISTS pg USING fts5(t, content='', detail=none,
+                                               tokenize='porter unicode61');
+              CREATE VIRTUAL TABLE IF NOT EXISTS pgx USING fts5(t, content='', detail=none, tokenize='unicode61');
+              CREATE VIRTUAL TABLE IF NOT EXISTS pgx_words USING fts5vocab(pgx, 'row');
               CREATE TABLE IF NOT EXISTS heads(store TEXT PRIMARY KEY, head TEXT);
               CREATE TABLE IF NOT EXISTS links(store TEXT, src TEXT, dst TEXT);
               CREATE INDEX IF NOT EXISTS links_dst ON links(store, dst);
               CREATE INDEX IF NOT EXISTS links_src ON links(store, src);""")
             self.db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
-            # search's scratch tables: this connection only, in memory (the image's root may be read-only)
-            self.db.executescript("""PRAGMA temp_store = MEMORY;
-              CREATE TEMP TABLE IF NOT EXISTS m(rid INTEGER PRIMARY KEY, store TEXT, path TEXT, b REAL);
-              CREATE TEMP TABLE IF NOT EXISTS sg(rid INTEGER, g INTEGER, written INTEGER);
-              CREATE INDEX IF NOT EXISTS temp.sg_rid ON sg(rid);""")
+            self._scratch(self.db)
             self.db.commit()
+
+    def _readers_only(self, path: str, workers: int = 0) -> Index:
+        self.path, self.workers, self.db = path, workers, None
+        self.mu = threading.RLock()          # the writer: self.db and every change to the index
+        self.idle: list[sqlite3.Connection] = []
+        self.idle_mu = threading.Lock()
+        self.procs: ProcessPoolExecutor | None = None
+        self.procs_mu = threading.Lock()
+        self.spans: collections.deque = collections.deque(maxlen=256)   # (pid, start, end) of worker searches
+        self.breaks = 0                      # pools broken in a row: after 3, search in-process
+        return self
+
+    def _pool(self) -> ProcessPoolExecutor | None:
+        if not self.workers:
+            return None
+        with self.procs_mu:
+            if self.procs is None:
+                try:
+                    self.procs = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
+                except Exception as e:                    # no process support here (semaphores, a limit)
+                    self._no_workers(e)
+            return self.procs
+
+    def _no_workers(self, e: BaseException) -> None:
+        log.warning("searching in-process from now on: search processes failed (%s: %s)", type(e).__name__, e)
+        self.workers = 0
+
+    def warm(self) -> None:
+        """Start one search process now, so the first search doesn't wait for it. Never fails."""
+        try:
+            pool = self._pool()
+            if pool:
+                pool.submit(os.getpid)
+        except Exception as e:
+            self._no_workers(e)
+
+    @staticmethod
+    def _scratch(db: sqlite3.Connection) -> None:
+        """search's scratch tables: one connection's own, in memory (the image's root may be read-only)."""
+        db.executescript("""PRAGMA temp_store = MEMORY;
+          CREATE TEMP TABLE IF NOT EXISTS m(pid INTEGER PRIMARY KEY, b REAL);
+          CREATE TEMP TABLE IF NOT EXISTS cov(pid INTEGER PRIMARY KEY, stem INTEGER DEFAULT 0,
+                                              wr INTEGER DEFAULT 0);""")
+
+    @contextlib.contextmanager
+    def reader(self, timing: dict | None = None):
+        """A connection for reads: one of a pool on the WAL file, so searches run at once and alongside the
+        writer, each seeing the index as last committed (one snapshot per search). An in-memory index has one
+        connection, shared under the lock. timing["wait"]: ms spent getting it."""
+        t0 = time.perf_counter()
+        if self.path == ":memory:":
+            with self.mu:
+                if timing is not None:
+                    timing["wait"] = round((time.perf_counter() - t0) * 1000, 1)
+                try:
+                    yield self.db
+                finally:
+                    self.db.commit()                       # end the transaction the scratch tables opened
+            return
+        with self.idle_mu:
+            db = self.idle.pop() if self.idle else None
+        if db is None:
+            db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=30)
+            db.execute(f"PRAGMA mmap_size = {self.MMAP}")
+            self._scratch(db)
+        if timing is not None:
+            timing["wait"] = round((time.perf_counter() - t0) * 1000, 1)
+        ok = False
+        try:
+            db.execute("BEGIN")
+            yield db
+            ok = True
+        finally:
+            try:
+                db.execute("ROLLBACK")                     # a read: nothing to keep; scratch rows go too
+            except sqlite3.Error:
+                ok = False
+            with self.idle_mu:
+                keep = ok and len(self.idle) < self.READERS
+                if keep:
+                    self.idle.append(db)
+            if not keep:
+                db.close()
+
+    def _broken(self, pool: ProcessPoolExecutor) -> None:
+        """Drop a broken pool (the next search starts a new one); after 3 in a row, search in-process."""
+        with self.procs_mu:
+            if self.procs is pool:
+                self.procs = None
+                self.breaks += 1
+                if self.workers:
+                    log.warning("search processes stopped (%d in a row); starting new ones", self.breaks)
+                if self.breaks >= 3:
+                    self._no_workers(RuntimeError("search processes keep stopping"))
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    def close(self) -> None:
+        with self.procs_mu:
+            procs, self.procs, self.workers = self.procs, None, 0
+        if procs:
+            procs.shutdown(wait=True, cancel_futures=True)
+        with self.idle_mu:
+            idle, self.idle = self.idle, []
+        for db in idle:
+            db.close()
+        if self.db:
+            with self.mu:
+                self.db.close()
 
     def index_file(self, store: Store, rel: str, changed: int | None = None, manifest: dict | None = None,
                    fresh: bool = False):
@@ -1134,7 +1251,7 @@ class Index:
             if not fresh:
                 old = self.db.execute("SELECT r0, r1 FROM files WHERE store=? AND path=?", (store.name, rel)).fetchone()
                 if old and old[0] is not None:    # a file's sections have consecutive rowids: delete by range
-                    self._drop_sec("rowid BETWEEN ? AND ?", old)
+                    self._drop_pages("store=? AND path=?", (store.name, rel), "rowid BETWEEN ? AND ?", old)
                 self.db.execute("DELETE FROM files WHERE store=? AND path=?", (store.name, rel))
                 self.db.execute("DELETE FROM links WHERE store=? AND src=?", (store.name, rel))
             try:
@@ -1150,17 +1267,19 @@ class Index:
             fields = m["search"].get("meta_fields") or DEFAULT_META_FIELDS
             meta = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v)
                             for k, v in fm.items() if k in fields and v is not None)
+            pid = self.db.execute("INSERT INTO files(store, path, title, size, changed, revision, fm) "
+                                  "VALUES(?,?,?,?,?,?,?)", (store.name, rel, title, len(data), changed or 0,
+                                                           blob_hash(data), json.dumps(fm, default=str))).lastrowid
             ids = []
             for s in sections(text):
-                rid = self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?)", (store.name, rel, s["heading"] or title,
-                                      s["body"], meta, s["start"], s["end"])).lastrowid
-                self.db.execute("INSERT INTO secx(rowid, path, heading, body, meta) VALUES(?,?,?,?,?)",
-                                (rid, rel, s["heading"] or title, s["body"], meta))
-                ids.append(rid)
+                ids.append(self.db.execute("INSERT INTO sec VALUES(?,?,?,?,?,?,?,?)", (
+                    store.name, rel, s["heading"] or title, s["body"], meta, s["start"], s["end"], pid)).lastrowid)
             self.db.executemany("INSERT INTO links VALUES(?,?,?)", [(store.name, rel, d) for d in page_links(rel, text)])
-            self.db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)",
-                            (store.name, rel, title, len(data), changed or 0, blob_hash(data),
-                             json.dumps(fm, default=str), min(ids) if ids else None, max(ids) if ids else None))
+            if ids:
+                self.db.execute("UPDATE files SET r0 = ?, r1 = ? WHERE id = ?", (min(ids), max(ids), pid))
+                for t in ("pg", "pgx"):
+                    self.db.execute(f"INSERT INTO {t}(rowid, t) SELECT ?, {self.PAGE_WORDS} FROM sec "
+                                    f"WHERE rowid BETWEEN ? AND ?", (pid, min(ids), max(ids)))
 
     @staticmethod
     def _times(store: Store, rev_range: str | None) -> dict[str, int]:
@@ -1203,7 +1322,7 @@ class Index:
             known = {}
             if full or not row:
                 times = self._times(store, None)
-                self._drop_sec("store=?", (store.name,))
+                self._drop_pages("store=?", (store.name,), "store=?", (store.name,))
                 self.db.execute("DELETE FROM files WHERE store=?", (store.name,))
                 self.db.execute("DELETE FROM links WHERE store=?", (store.name,))
                 changed = store.files()
@@ -1233,7 +1352,7 @@ class Index:
             return self.refresh(store)                    # a small catch-up: one transaction as usual
         m, times, changed = store.manifest(), self._times(store, None), store.files()
         with self.mu:                                     # no heads row until the end: a crash midway rebuilds
-            self._drop_sec("store=?", (store.name,))
+            self._drop_pages("store=?", (store.name,), "store=?", (store.name,))
             for t in ("heads", "files", "links"):
                 self.db.execute(f"DELETE FROM {t} WHERE store=?", (store.name,))
             self.db.commit()
@@ -1249,19 +1368,26 @@ class Index:
             self.db.commit()
         return len(changed)
 
-    def _drop_sec(self, where: str, args) -> None:
-        """Delete sections from sec and secx. secx keeps no text, so FTS5 needs each row's words back to remove
-        them: they come from sec, which indexed the same values. Caller holds self.mu."""
-        self.db.execute(f"INSERT INTO secx(secx, rowid, path, heading, body, meta) SELECT 'delete', rowid, path, "
-                        f"heading, body, meta FROM sec WHERE {where}", args)
-        self.db.execute(f"DELETE FROM sec WHERE {where}", args)
+    # a page's words for pg and pgx: its sections' indexed columns (order doesn't matter: no positions)
+    PAGE_WORDS = ("group_concat(coalesce(path, '') || ' ' || coalesce(heading, '') || ' ' || coalesce(body, '') "
+                  "|| ' ' || coalesce(meta, ''), ' ')")
+
+    def _drop_pages(self, files_where: str, files_args, sec_where: str, sec_args) -> None:
+        """Delete pages' words from pg and pgx, then their sections from sec (before their files rows). pg and pgx
+        keep no text, so FTS5 needs each page's words back to remove them: they come from sec, which holds the
+        same values. Caller holds self.mu."""
+        for t in ("pg", "pgx"):
+            self.db.execute(f"INSERT INTO {t}({t}, rowid, t) SELECT 'delete', f.id, (SELECT {self.PAGE_WORDS} FROM "
+                            f"sec WHERE sec.rowid BETWEEN f.r0 AND f.r1) FROM files f WHERE {files_where} AND "
+                            f"f.r0 IS NOT NULL", files_args)
+        self.db.execute(f"DELETE FROM sec WHERE {sec_where}", sec_args)
 
     def forget(self, keep: set[str]) -> list[str]:
         """Drop every store not in keep (removed from the registry)."""
         with self.mu:
             gone = [r[0] for r in self.db.execute("SELECT store FROM heads").fetchall() if r[0] not in keep]
             for s in gone:
-                self._drop_sec("store=?", (s,))
+                self._drop_pages("store=?", (s,), "store=?", (s,))
                 for t in ("files", "heads", "links"):
                     self.db.execute(f"DELETE FROM {t} WHERE store=?", (s,))
             self.db.commit()
@@ -1269,12 +1395,13 @@ class Index:
 
     def search(self, query: str, stores: list[str], filters: dict | None = None, limit: int = 10,
                path: str | None = None, changed_after: str | None = None, changed_before: str | None = None,
-               demote: dict[str, dict] | None = None, links_to: str | None = None
+               demote: dict[str, dict] | None = None, links_to: str | None = None, timing: dict | None = None
                ) -> list[dict]:
         """filters: frontmatter field -> exact value, a list (any of), or {"after": x, "before": y} (string
         order, so ISO dates work). A list-valued field matches if any element does. demote: store -> {paths:
         [globs], where: {field: [values]}}; demoted pages come after every page that isn't. One hit
-        per page, with up to five of its other matching sections in `also`. Ranking: see _ranked."""
+        per page, with up to five of its other matching sections in `also`. Ranking: see _ranked. timing: a dict
+        that gets the milliseconds each phase took (match, coverage, snippet), for the audit log."""
         if not stores:
             return []
         try:
@@ -1286,12 +1413,44 @@ class Index:
             raise StoreError("empty query: give words (two letters or more), or narrow without words: filters "
                              "(e.g. {\"number\": \"S-1042\"}), path, changed_after / changed_before or links_to "
                              "list every page that matches")
+        timing = {} if timing is None else timing
+        pool = self._pool()
+        if pool:
+            t0 = time.monotonic()
+            try:
+                job = pool.submit(_search_in_worker, self.path, (
+                    query, stores, filters, limit, path, changed_after, changed_before, demote, links_to))
+            except BrokenProcessPool:
+                job = None
+            except Exception as e:                        # can't start a process: search here from now on
+                self._no_workers(e)
+                job = None
+            try:
+                hits, tm, span, busy = job.result() if job else (None, None, None, None)
+            except BrokenProcessPool:                     # a worker died (killed, out of memory)
+                job = None
+            if job is None:
+                self._broken(pool)
+            else:
+                self.breaks = 0
+                self.spans.append(span)
+                timing.update(tm)
+                timing["wait"] = round(max(0.0, time.monotonic() - t0 - busy) * 1000, 1)
+                return hits
+        with self.reader(timing) as db:
+            try:
+                return self._search(db, query, groups, q, stores, filters, limit, path, changed_after,
+                                    changed_before, demote, links_to, timing)
+            except sqlite3.OperationalError as e:
+                raise StoreError(f"search failed: {e}")
+
+    def _search(self, db, query, groups, q, stores, filters, limit, path, changed_after, changed_before, demote,
+                links_to, timing) -> list[dict]:
         where, args = [f"sec.store IN ({','.join('?' * len(stores))})"], list(stores)
         if links_to:
             target = links_to.strip().lstrip("/")
-            with self.mu:
-                row = self.db.execute("SELECT title, fm FROM files WHERE path=? AND store IN (%s) LIMIT 1"
-                                      % ",".join("?" * len(stores)), [target, *stores]).fetchone()
+            row = db.execute("SELECT title, fm FROM files WHERE path=? AND store IN (%s) LIMIT 1"
+                             % ",".join("?" * len(stores)), [target, *stores]).fetchone()
             keys = link_keys(target, json.loads(row[1]) if row and row[1] else {}, row[0] if row else "")
             where.append(f"EXISTS (SELECT 1 FROM links l WHERE l.store = sec.store AND l.src = sec.path AND l.dst IN "
                          f"({','.join('?' * len(keys))}))")
@@ -1324,21 +1483,15 @@ class Index:
         if changed_before:
             where.append("files.changed < ?"); args.append(_date_epoch(changed_before, "changed_before"))
         limit = max(1, min(limit, 50))
-        with self.mu:
-            try:
-                if q:
-                    return self._ranked(groups, q, stores, where, args, limit, demote,
-                                        quoted={x.strip().lower() for x in re.findall(r'"([^"]*)"', query)})
-                rows = self.db.execute(
-                    f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
-                               substr(sec.body, 1, 160), files.fm, files.changed
-                        FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                        WHERE {' AND '.join(where)} ORDER BY files.changed DESC, sec.path, sec.start LIMIT ?""",
-                    [*args, limit * 10]).fetchall()
-            except sqlite3.OperationalError as e:
-                raise StoreError(f"search failed: {e}")
-            finally:
-                self.db.commit()                          # end the transaction search's scratch tables opened
+        if q:
+            return self._ranked(db, groups, q, stores, where, args, limit, demote, timing,
+                                quoted={x.strip().lower() for x in re.findall(r'"([^"]*)"', query)})
+        rows = db.execute(
+            f"""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
+                       substr(sec.body, 1, 160), files.fm, files.changed
+                FROM sec JOIN files ON files.id = sec.pid
+                WHERE {' AND '.join(where)} ORDER BY files.changed DESC, sec.path, sec.start LIMIT ?""",
+            [*args, limit * 10]).fetchall()
         # no words: the pages that match, newest first
         rows = sorted(rows, key=lambda r: self._demoted(demote, r[0], r[1], r[8]))
         out, seen = [], set()
@@ -1365,12 +1518,13 @@ class Index:
                 "snippet": (r[7] or "").replace("\n", " "), "revision": r[6],
                 "changed": time.strftime("%Y-%m-%d", time.gmtime(changed)) if changed else None}
 
-    COVERAGE_POWER = 3       # a page's bm25 is scaled by (its share of the query's weight) ** this
+    COVERAGE_POWER = 3       # a page's bm25 is scaled by (its share of the query's weight) ** this (an integer)
     STEM_ONLY = 0.5          # the weight a word keeps when a page has it only through its Porter stem
     COMMON = 0.3             # in a large index, a word in more than this share of sections is left out
     LARGE = 2000             # sections: below this every word counts (and costs little)
+    BM25 = "bm25(sec, 0, 3.0, 4.0, 1.0, 2.0)"
 
-    def _ranked(self, groups, q, stores, where, args, limit, demote, quoted=frozenset()) -> list[dict]:
+    def _ranked(self, db, groups, q, stores, where, args, limit, demote, timing, quoted=frozenset()) -> list[dict]:
         """Rank pages by bm25, scaled by how much of the query each contains.
 
         Coverage is per page, over all its sections: a page whose title names the product and whose body says
@@ -1381,18 +1535,35 @@ class Index:
         COVERAGE_POWER, so a page missing one of two rare words keeps an eighth of its score, and repeating the
         words it has can't lift it over the page that has them all. (Strict all-words-first did worse on real
         agent queries, which often add a word the answer page lacks.) The hit shows the page's section with the
-        most of the query. Caller holds self.mu."""
-        db = self.db
+        most of the query.
+
+        Cost: one bm25 pass over the matching sections (kept as each page's best), then per group one lookup in
+        pg and one in pgx, which hold each page's words once, so coverage never revisits sections; the scoring
+        runs in SQLite, so searches on other connections run alongside it. Only the hits' own sections are read
+        again. timing gets ms per phase: match, coverage, snippet."""
+        clock = [time.perf_counter()]
+        def mark(phase):
+            now = time.perf_counter()
+            timing[phase] = timing.get(phase, 0) + round((now - clock[0]) * 1000, 1)
+            clock[0] = now
         # Words in most sections ('the', 'how', 'error' in a store of error reports) say nothing about which page
         # answers, and each costs a pass over nearly every section: leave them out when the query has others.
+        # A word counts as written: 'configured' isn't common because 'configure' is everywhere. The sections
+        # that have it as written are estimated from those with its stem, by the pages that have each.
         sections_all = db.execute("SELECT sum(r1 - r0 + 1) FROM files").fetchone()[0] or 1
         def common(g):
-            n = 0
+            n = 0.0
             for t in g:
-                w = t.strip('"').lower()
+                w = t.strip('"')
                 if not re.fullmatch(r"\w+", w):
                     return False
-                n += (db.execute("SELECT doc FROM secx_words WHERE term = ?", (w,)).fetchone() or (0,))[0]
+                by_stem = db.execute("SELECT count(*) FROM sec WHERE sec MATCH ?", (t,)).fetchone()[0]
+                if by_stem > self.COMMON * sections_all:
+                    pages_stem = db.execute("SELECT count(*) FROM pg WHERE pg MATCH ?", (t,)).fetchone()[0] or 1
+                    pages_written = (db.execute("SELECT doc FROM pgx_words WHERE term = ?",
+                                                (w.lower(),)).fetchone() or (0,))[0]
+                    by_stem *= min(1.0, pages_written / pages_stem)
+                n += by_stem
             return n > self.COMMON * sections_all
         content = [g for g in groups if not (len(g) == 1 and g[0].strip('"').lower() in STOPWORDS - quoted)]
         rare = [g for g in content if not common(g)] if sections_all >= self.LARGE else content
@@ -1402,87 +1573,127 @@ class Index:
             groups = []
         pages = db.execute(f"SELECT count(*) FROM files WHERE store IN ({','.join('?' * len(stores))})",
                            stores).fetchone()[0] or 1
-        join_files = "JOIN files ON files.store = sec.store AND files.path = sec.path" if any(
-            "files." in w for w in where) else ""
-        db.execute("DELETE FROM m"); db.execute("DELETE FROM sg")
-        # every matching section once, with its bm25; then per group the sections that hold it, by stem and as
-        # written (rowids only: the index answers those without reading a row)
-        db.execute(f"""INSERT INTO m SELECT sec.rowid, sec.store, sec.path, bm25(sec, 0, 3.0, 4.0, 1.0, 2.0)
-                       FROM sec {join_files} WHERE sec MATCH ? AND {' AND '.join(where)}""", [q, *args])
+        join_files = "JOIN files ON files.id = sec.pid" if any("files." in w for w in where) else ""
+        if len(groups) > 62:                             # one bit per group in a 64-bit integer: words past the
+                                                         # 62nd that count are left out
+            groups = groups[:62]
+            q = " OR ".join(dict.fromkeys(t for g in groups for t in g))
+        for t in ("m", "cov"):
+            db.execute(f"DELETE FROM {t}")
+        # each matching page once, with its best section's bm25
+        db.execute(f"""INSERT INTO m(pid, b) SELECT sec.pid, {self.BM25} FROM sec {join_files}
+                       WHERE sec MATCH ? AND {' AND '.join(where)}
+                       ON CONFLICT(pid) DO UPDATE SET b = min(b, excluded.b)""", [q, *args])
+        mark("match")
+        # per group, the pages that have it by stem and as written: a bit each in cov (one row per page, no sort)
         for gi, g in enumerate(groups):
-            db.execute(f"INSERT INTO sg SELECT rowid, {gi}, 0 FROM sec WHERE sec MATCH ?", [" OR ".join(g)])
+            bit, terms = 1 << gi, " OR ".join(g)
             written = [as_written(t.strip('"')) for t in g]
+            if not all(re.fullmatch(r"[^\W_]+", t.strip('"')) for t in g):
+                # a phrase, or a term FTS5 splits (apps-1): by section, and it matches as written
+                db.execute("INSERT INTO cov(pid, stem, wr) SELECT pid, :b, :b FROM sec WHERE sec MATCH :q "
+                           "ON CONFLICT(pid) DO UPDATE SET stem = stem | :b, wr = wr | :b", {"b": bit, "q": terms})
+                continue
+            db.execute("INSERT INTO cov(pid, stem) SELECT rowid, :b FROM pg WHERE pg MATCH :q "
+                       "ON CONFLICT(pid) DO UPDATE SET stem = stem | :b", {"b": bit, "q": terms})
             if all(written):
-                db.execute(f"INSERT INTO sg SELECT rowid, {gi}, 1 FROM secx WHERE secx MATCH ?", [" OR ".join(written)])
-            else:                                        # a phrase or a compound term: matches as written
-                db.execute(f"INSERT INTO sg SELECT rid, {gi}, 1 FROM sg WHERE g = {gi}")
+                db.execute("INSERT INTO cov(pid, wr) SELECT rowid, :b FROM pgx WHERE pgx MATCH :q "
+                           "ON CONFLICT(pid) DO UPDATE SET wr = wr | :b", {"b": bit, "q": " OR ".join(written)})
+            else:                                        # a number or code: as written is as stemmed
+                db.execute("UPDATE cov SET wr = wr | :b WHERE stem & :b", {"b": bit})
+        has = lambda gi, col="c.stem": f"({col} >> {gi} & 1)"
+        df = list(db.execute("SELECT " + ", ".join(f"coalesce(sum({has(gi)}), 0)" for gi in range(len(groups))) +
+                             " FROM cov c JOIN m ON m.pid = c.pid").fetchone()) if groups else []
+        idf = [math.log(1 + (pages - df[gi] + 0.5) / (df[gi] + 0.5)) for gi in range(len(groups))]
         # a page has a group if it matches by stem (an as-written form alone, in a page that doesn't, isn't the
-        # word as searched); it has it as written if any of its sections does
-        have = db.execute("SELECT m.store, m.path, sg.g, max(sg.written) FROM sg JOIN m ON m.rid = sg.rid "
-                          "GROUP BY m.store, m.path, sg.g HAVING min(sg.written) = 0").fetchall()
-        df = Counter(g for _, _, g, _ in have)
-        idf = [math.log(1 + (pages - df.get(gi, 0) + 0.5) / (df.get(gi, 0) + 0.5)) for gi in range(len(groups))]
-        total = sum(idf) or 1.0
-        page: dict[tuple, dict] = {}
-        for st, path, g, written in have:
-            p = page.setdefault((st, path), {"w": 0.0, "mask": 0})
-            p["w"] += idf[g] * (1 if written else self.STEM_ONLY)
-            p["mask"] |= 1 << g
-        fm_col, fm_join = ("files.fm", "JOIN files ON files.store = m.store AND files.path = m.path") if demote \
-            else ("NULL", "")
-        for st, path, b, fm in db.execute(f"SELECT m.store, m.path, min(m.b), {fm_col} FROM m {fm_join} "
-                                          f"GROUP BY m.store, m.path"):
-            p = page.setdefault((st, path), {"w": total, "mask": 0})
-            p["score"] = b * (p["w"] / total) ** self.COVERAGE_POWER
-            p["low"] = self._demoted(demote, st, path, fm)
-        top = sorted(page, key=lambda k: (page[k]["low"], page[k]["score"], k))[:limit]
-        informative = [gi for gi in range(len(groups)) if df.get(gi, 0) <= pages / 4] or list(range(len(groups)))
+        # word as searched); it has it as written if it also matches as written
+        share = "1.0" if not groups else "(" + " + ".join(
+            f"{has(gi)} * (CASE WHEN {has(gi, 'c.wr')} THEN {w!r} ELSE {w * self.STEM_ONLY!r} END)"
+            for gi, w in enumerate(idf)) + f") / {sum(idf) or 1.0!r}"
+        cube = " * ".join(["x.cv"] * int(self.COVERAGE_POWER))
+        sql = f"""SELECT f.id, f.store, f.path, f.fm, f.r0, f.r1, f.title, f.revision, f.changed, x.stem
+                  FROM (SELECT m.pid, m.b, ifnull(c.stem, 0) AS stem, ifnull({share}, 0) AS cv
+                        FROM m LEFT JOIN cov c ON c.pid = m.pid) x JOIN files f ON f.id = x.pid
+                  ORDER BY x.b * {cube}, f.store, f.path LIMIT ?"""
+        n = limit                                        # demoted pages come after every page that isn't
+        while True:
+            rows = db.execute(sql, (n,)).fetchall()
+            low = [r for r in rows if demote and self._demoted(demote, r[1], r[2], r[3])]
+            top = [r for r in rows if r not in low]
+            if len(top) >= limit or len(rows) < n:
+                break
+            n *= 4
+        top = (top + low)[:limit]
+        mark("coverage")
+        informative = [gi for gi in range(len(groups)) if df[gi] <= pages / 4] or list(range(len(groups)))
         label = lambda gi: " OR ".join(t.strip('"') for t in groups[gi])
+        # each hit's matching sections, and which groups each holds: one statement per hit
+        picks = []
+        for pid, st, path, fm, r0, r1, title, rev, changed, stem in top:
+            got = [gi for gi in range(len(groups)) if stem >> gi & 1]
+            arms = [f"SELECT -1, rowid, {self.BM25}, heading, start, end FROM sec WHERE sec MATCH ? AND rowid "
+                    f"BETWEEN ? AND ?"] + [f"SELECT {gi}, rowid, 0, NULL, NULL, NULL FROM sec WHERE sec MATCH ? AND "
+                                           f"rowid BETWEEN ? AND ?" for gi in got]
+            secs, count = {}, Counter()
+            for gi, rid, b, heading, start, end in db.execute(
+                    " UNION ALL ".join(arms), [x for t in [q] + [" OR ".join(groups[gi]) for gi in got]
+                                              for x in (t, r0, r1)]):
+                if gi < 0:
+                    secs[rid] = (b, heading, start, end)
+                else:
+                    count[rid] += 1
+            ranked = sorted(secs, key=lambda rid: (-count[rid], secs[rid][0]))   # most of the query, then bm25
+            picks.append((ranked[0], secs, ranked[1:], got))
+        snip = "SELECT rowid, snippet(sec, 3, '**', '**', '…', 16) FROM sec WHERE sec MATCH ? AND rowid = ?"
+        snips = dict(db.execute(" UNION ALL ".join([snip] * len(picks)),
+                                [x for p in picks for x in (q, p[0])]).fetchall()) if picks else {}
         out = []
-        for k in top:
-            p = page[k]
-            r0, r1 = db.execute("SELECT r0, r1 FROM files WHERE store = ? AND path = ?", k).fetchone()
-            rows = db.execute("SELECT m.rid, m.b, (SELECT count(DISTINCT g) FROM sg WHERE sg.rid = m.rid AND "
-                              "sg.written = 0) FROM m "
-                              "WHERE m.rid BETWEEN ? AND ?", (r0, r1)).fetchall()
-            rows.sort(key=lambda x: (-x[2], x[1]))      # the section with the most of the query, then by bm25
-            r = db.execute("""SELECT sec.store, sec.path, sec.heading, sec.start, sec.end, files.title, files.revision,
-                                     snippet(sec, 3, '**', '**', '…', 16), files.changed
-                              FROM sec JOIN files ON files.store = sec.store AND files.path = sec.path
-                              WHERE sec MATCH ? AND sec.rowid = ?""", (q, rows[0][0])).fetchone()
-            h = self._hit(r[:8], r[8])
-            got = [gi for gi in range(len(groups)) if p["mask"] >> gi & 1]
+        for (pid, st, path, fm, r0, r1, title, rev, changed, stem), (best, secs, rest, got) in zip(top, picks):
+            _, heading, start, end = secs[best]
+            h = self._hit((st, path, heading, start, end, title, rev, snips.get(best)), changed)
             if groups:
                 h["matched"] = [label(gi) for gi in got]
             lacking = [label(gi) for gi in informative if gi not in got]
             if lacking:
                 h["missing"] = lacking
-            also = sorted(rows[1:], key=lambda x: x[1])[:5]
+            also = sorted(sorted(rest, key=lambda rid: secs[rid][0])[:5], key=lambda rid: secs[rid][2])
             if also:
-                h["also"] = [{"heading": a[0], "lines": f"{a[1]}-{a[2]}"} for a in db.execute(
-                    f"SELECT heading, start, end FROM sec WHERE rowid IN ({','.join('?' * len(also))}) ORDER BY start",
-                    [x[0] for x in also])]
+                h["also"] = [{"heading": secs[rid][1], "lines": f"{secs[rid][2]}-{secs[rid][3]}"} for rid in also]
             out.append(h)
+        mark("snippet")
         return out
 
     def listing(self, store: str, prefix: str = "") -> list[dict]:
         p = prefix.lstrip("/")
-        with self.mu:
-            rows = self.db.execute("SELECT path, title, size, changed FROM files WHERE store=? AND path >= ? AND "
+        with self.reader() as db:
+            rows = db.execute("SELECT path, title, size, changed FROM files WHERE store=? AND path >= ? AND "
                                    "path < ? ORDER BY path", (store, p, p + "\U0010ffff")).fetchall()
         return [{"path": r[0], "title": r[1], "size": r[2],
                  "changed": time.strftime("%Y-%m-%d", time.gmtime(r[3])) if r[3] else None} for r in rows]
 
     def head(self, store: str) -> str | None:
         """The commit the store's index reflects."""
-        with self.mu:
-            r = self.db.execute("SELECT head FROM heads WHERE store=?", (store,)).fetchone()
+        with self.reader() as db:
+            r = db.execute("SELECT head FROM heads WHERE store=?", (store,)).fetchone()
         return r[0] if r else None
 
     def stats(self, store: str) -> tuple[int, int]:
-        with self.mu:
-            r = self.db.execute("SELECT count(*), coalesce(sum(size),0) FROM files WHERE store=?", (store,)).fetchone()
+        with self.reader() as db:
+            r = db.execute("SELECT count(*), coalesce(sum(size),0) FROM files WHERE store=?", (store,)).fetchone()
         return r[0], r[1]
+
+
+_WORKER_INDEX: dict[str, Index] = {}
+
+
+def _search_in_worker(path: str, args: tuple) -> tuple[list[dict], dict, tuple[int, float, float], float]:
+    """Index.search in a search process: its own read connections on the index file (WAL: it sees what the
+    service last committed, alongside the writer). Returns the hits, ms per phase, (pid, start, end) as wall-clock
+    time (comparable across processes) and the seconds it took."""
+    idx = _WORKER_INDEX.get(path) or _WORKER_INDEX.setdefault(path, Index.__new__(Index)._readers_only(path))
+    t0, start, timing = time.perf_counter(), time.time(), {}
+    hits = idx.search(*args, timing=timing)
+    return hits, timing, (os.getpid(), start, time.time()), time.perf_counter() - t0
 
 
 def scope_span(text: str, heading: str | None, lines: str | None) -> tuple[int, int]:

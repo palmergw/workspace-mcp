@@ -1,0 +1,6 @@
+[["billing portal remittance failed", "stories/S-90001.md"],
+ ["federated contacts", "stories/S-90002.md"],
+ ["federated contacts sync", "stories/S-90002.md"],
+ ["rotate scheduler credentials quarterly keyvault", "runbooks/R-90003.md"],
+ ["how do I rotate the scheduler credentials quarterly", "runbooks/R-90003.md"],
+ ["\"billing portal\" remittance failed", "stories/S-90001.md"]]

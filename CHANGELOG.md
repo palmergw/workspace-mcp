@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- **Searches run at once.** Every search ran under the index's one lock on one SQLite connection, so searches
+  from several agents queued: with 8 at once, each took about 10 times as long. Searches now run in their own
+  processes (`WS_SEARCH_WORKERS`, default: the CPU count, at most 8), started as searches overlap, each with its
+  own read connections on the index (WAL: a search sees the last commit and never waits for the writer). Threads
+  weren't enough: SQLite's memory accounting takes a process-wide lock on every allocation, and so does the
+  image's C library (musl), so threaded searches spent most of their time waiting. On a 16,000-page test store
+  served from the image, the audit log's median per search is 89 ms with 8 clients at once and 74 ms with one
+  (2.3.0: 1,343 and 133 ms). Each process holds about 17 MB. The image now starts the service as
+  `python -m workspace`, so search processes don't load the MCP server; `python -m workspace.server` still works.
+- **Search costs less.** 2.3.0's coverage pass revisited every matching section for every query word and
+  sorted the lot. Each page's words are now indexed once more, per page (stemmed and as written, words only:
+  about the size of 2.3.0's unstemmed table, which goes), so coverage is one lookup per word, kept as one row
+  per page; only the hits' own sections are read again, and readers map the index file into memory. On the
+  same store, one search in the index takes 57 ms at the median and 99 ms at p90 (2.3.0: 81 and 178; 2.2.1:
+  91 and 130). Ranking is unchanged: on 172 test queries every hit, heading, `matched` and `missing` is the same
+  as 2.3.0's. The index schema moves to 8: the first start rebuilds it, and the index is about 2% larger.
+- **The audit log times each search.** A search's line has `phases`: ms waiting for a search process (`wait`),
+  matching (`match`), coverage, snippets and links, so a slow search can be diagnosed.
+- **Benchmarks in the repo.** `bench/` has the tools behind these numbers: generated test stores, per-search
+  timing alone and under load, and a top-10 diff between versions to check that ranking hasn't moved.
+
 ## 2.3.0 (2026-12-12)
 
 - **Search ranks the page with every word first.** Search used to rank sections by bm25 over any of the

@@ -18,4 +18,4 @@ EXPOSE 8080
 # GitHub outage must not make the proxy drop a service that can still serve reads from its clones.
 HEALTHCHECK --interval=30s --timeout=8s --start-period=120s \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/livez', timeout=7).status == 200 else 1)"
-CMD ["python", "-u", "-m", "workspace.server"]
+CMD ["python", "-u", "-m", "workspace"]

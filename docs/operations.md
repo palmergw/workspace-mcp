@@ -89,6 +89,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_SYNC_SECONDS` | 60 | Pull interval |
 | `WS_HEALTH_MAX_AGE` | max(300, 5×sync) | Seconds without a good sync before `/healthz` fails |
 | `WS_GC_HOURS` | 24 | `git gc` interval per clone (automatic maintenance is off) |
+| `WS_SEARCH_WORKERS` | CPUs, at most 8 (0 with `--stdio`) | Processes that run searches, so searches from several agents run at once. Started as searches overlap and then kept; each holds about 17 MB, and they share the index file's page cache. `0` runs each search in its request's thread, one at a time. Start the service as `python -m workspace` (the image does) so they don't load the MCP server |
 | `WS_MAX_CHARS` | 18000 | Cap on a `read` result, in bytes of its JSON with any rules it carries. Keep it below the smallest tool-result limit of your clients: Copilot CLI moves a result over 20,480 bytes to a temp file and shows its model a 500-character preview. A read past the cap stops early and says which `lines=` to read next |
 | `WS_MAX_CHARS_CLIENT` | none | Per-client caps, `client=bytes,…`, e.g. `copilot=12000,claude-code=40000`. The first entry that is part of the caller's client name (MCP `clientInfo.name`, or the gateway's client header; case ignored) wins. The audit log's `client` field shows the names your clients send |
 | `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
@@ -191,11 +192,14 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
     instruction size.
   - Alert on `workspace_up == 0` or `workspace_store_sync_age_seconds > 300`.
 - **Audit:** one JSON line per tool call, reads included, on logger `workspace-mcp.audit`. Fields: `user`,
-  `client`, `via`, `tool`, `store`, `path`, `ok`, `ms`, `run`, `commit`, `error`. Ship stdout to the log platform.
+  `client`, `via`, `tool`, `store`, `path`, `ok`, `ms`, `run`, `commit`, `error`; a search adds `phases`, ms
+  spent waiting for a search process (`wait`), matching (`match`), weighing coverage (`coverage`), making
+  snippets (`snippet`) and links (`links`). Ship stdout to the log platform.
 
 ## Capacity and scaling
 
-- **One process per data volume** (a lock in `WS_DATA`). To scale, shard stores across instances; never run two
+- **Searches run in parallel** in up to `WS_SEARCH_WORKERS` processes; writes go one at a time per store.
+- **One instance per data volume** (a lock in `WS_DATA`). To scale, shard stores across instances; never run two
   instances on one volume.
 - **`/data` on a Docker-managed volume, not a host bind mount** on Docker Desktop (Windows, macOS): the host
   file share makes git and SQLite many times slower (one store of about 16,000 pages: first sync 15 minutes and

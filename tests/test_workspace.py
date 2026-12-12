@@ -3,7 +3,8 @@
 (or plain `pytest -q` with requirements-dev.txt installed). WS_SLOW=1 adds the 30,000-file index test. On Windows
 the tests that need POSIX features are skipped, each with its reason; see conftest.py for what keeps the rest the
 same on every OS."""
-import asyncio, dataclasses, json, logging, os, re, socket, subprocess, sys, threading, time
+import asyncio, concurrent.futures, dataclasses, json, logging, os, random, re, signal, socket, subprocess, sys, \
+    threading, time
 from pathlib import Path
 
 import httpx2 as httpx
@@ -774,6 +775,130 @@ def test_index_persists_and_refreshes_only_what_changed(env, tmp_path, monkeypat
     assert idx2.forget({"docs"}) == ["ws"] and idx2.stats("ws") == (0, 0)
 
 
+def _store_of(tmp_path, name, pages: dict[str, str]) -> Store:
+    repo = tmp_path / name
+    sh("git", "init", "-q", "-b", "main", str(repo))
+    (repo / "store.yaml").write_text("kind: mirror\n")
+    for p, text in pages.items():
+        (repo / p).parent.mkdir(parents=True, exist_ok=True)
+        (repo / p).write_text(text)
+    commit_all(repo, "pages")
+    return Store(name, repo, None)
+
+
+def _prose_pages(n: int, seed: int = 5) -> tuple[dict[str, str], list[str]]:
+    """n pages of made-up words, a few common and most rare (as in prose), so a search does real work."""
+    rnd = random.Random(seed)
+    syl = ["ka", "lo", "mi", "ne", "ru", "sa", "to", "vi", "za", "pe", "do", "fu", "gi", "ho", "ju", "be"]
+    vocab = sorted({"".join(rnd.choice(syl) for _ in range(rnd.randint(2, 4))) for _ in range(4000)})
+    word = lambda: vocab[int(len(vocab) * rnd.random() ** 3)]
+    pages = {}
+    for i in range(n):
+        secs = "".join(f"## Part {j}\n\n" + " ".join(word() for _ in range(rnd.randint(40, 120))) + "\n\n"
+                       for j in range(rnd.randint(2, 6)))
+        pages[f"p/{i:05d}.md"] = f"# Page {i} {word()} {word()}\n\n{secs}"
+    return pages, vocab
+
+
+def test_searches_run_at_once_in_search_processes(tmp_path):
+    """With workers, searches run in their own processes, at the same time, and find what an in-process search
+    finds. (In one process they would queue: SQLite's allocator and Python each hold a process-wide lock for part
+    of every search.)"""
+    pages, vocab = _prose_pages(1200)
+    s = _store_of(tmp_path, "big", pages)
+    path = str(tmp_path / "idx" / "index.sqlite")
+    idx = Index(path, workers=2)
+    idx.refresh(s)
+    here = Index.__new__(Index)._readers_only(path)              # the same file, searched in this process
+    q = " ".join(vocab[:12])                                     # common words: each search visits most pages
+    expected = here.search(q, ["big"])
+    assert len(expected) == 10
+    try:
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            list(ex.map(lambda _: idx.search(q, ["big"]), range(2)))     # starts both processes
+            for _ in range(3):
+                idx.spans.clear()
+                timings = [{} for _ in range(4)]
+                got = list(ex.map(lambda t: idx.search(q, ["big"], timing=t), timings))
+                assert got == [expected] * 4
+                spans = list(idx.spans)
+                if any(a[0] != b[0] and a[1] < b[2] and b[1] < a[2] for a in spans for b in spans):
+                    break
+            else:
+                pytest.fail(f"no two searches ran at the same time: {spans}")
+        assert len({pid for pid, _, _ in spans}) == 2 and os.getpid() not in {pid for pid, _, _ in spans}
+        assert all({"wait", "match", "coverage", "snippet"} <= set(t) for t in timings)
+    finally:
+        idx.close(); here.close()
+
+
+@pytest.mark.parametrize("workers", [0, 1])
+def test_search_reads_the_last_commit_without_waiting_for_the_writer(tmp_path, workers):
+    s = _store_of(tmp_path, "s", {"a.md": "# Quokka\n\nA small marsupial.\n", "b.md": "# Wombat\n\nBurrows.\n"})
+    path = tmp_path / "idx" / "index.sqlite"
+    idx = Index(str(path), workers=workers)
+    idx.refresh(s)
+    with idx.mu:                                       # the writer is mid-change: not yet committed
+        idx.db.execute("DELETE FROM files")
+        out = []
+        t = threading.Thread(target=lambda: out.append(idx.search("quokka", ["s"])), daemon=True)
+        t.start(); t.join(60)
+        idx.db.rollback()
+    assert out and out[0][0]["path"] == "a.md"        # didn't wait for the lock, and saw the last commit
+    (s.path / "c.md").write_text("# Numbat\n\nEats quokka food.\n")
+    commit_all(s.path, "c")
+    idx.refresh(s)
+    assert {h["path"] for h in idx.search("quokka", ["s"])} == {"a.md", "c.md"}
+    if workers:                                        # a search process that dies is replaced
+        pid = idx.spans[-1][0]
+        os.kill(pid, signal.SIGTERM)
+        assert idx.search("numbat", ["s"])[0]["path"] == "c.md"
+        assert idx.search("wombat", ["s"])[0]["path"] == "b.md" and idx.spans[-1][0] != pid
+    idx.close()
+    for f in path.parent.iterdir():                    # nothing holds the file open (Windows can't delete it then)
+        f.unlink()
+
+
+def test_search_falls_back_to_in_process_when_processes_fail(tmp_path, monkeypatch, caplog):
+    """No process support (no semaphores, a PID limit) or processes that keep dying: search in-process."""
+    import workspace.store as store_mod
+    s = _store_of(tmp_path, "s", {"a.md": "# Quokka\n\nA small marsupial.\n"})
+    idx = Index(str(tmp_path / "idx" / "index.sqlite"), workers=2)
+    idx.refresh(s)
+    def no_processes(*a, **k):
+        raise OSError("no semaphores")
+    monkeypatch.setattr(store_mod, "ProcessPoolExecutor", no_processes)
+    idx.warm()                                         # never fails: the service starts as before
+    assert idx.workers == 0 and idx.search("quokka", ["s"])[0]["path"] == "a.md"
+    assert any("searching in-process" in r.message for r in caplog.records)
+    monkeypatch.undo()
+    idx.workers = 2
+
+    class Dies:
+        def __init__(self, *a, **k): pass
+        def submit(self, *a, **k): raise store_mod.BrokenProcessPool("gone")
+        def shutdown(self, **k): pass
+    monkeypatch.setattr(store_mod, "ProcessPoolExecutor", Dies)
+    for _ in range(3):
+        assert idx.search("quokka", ["s"])[0]["path"] == "a.md"
+    assert idx.workers == 0                            # three broken pools in a row: no more processes
+    idx.close()
+
+
+def test_file_backed_service_finds_an_edit_at_once(env, tmp_path):
+    """A write commits the index before it returns, so the next search, in a search process, finds it."""
+    svc = Service({"ws": env["ws"], "docs": env["docs"]}, env["svc"].auth,
+                  index_path=str(tmp_path / "i" / "index.sqlite"), search_workers=1)
+    try:
+        svc.sync_all(full=True)
+        ws = env["ws"]
+        svc.t_edit(AGENT, "ws", "notes/mqtt.md", "Mosquitto", "Mosquitto axolotl", rev(ws, "notes/mqtt.md"))
+        assert svc.t_search(AGENT, "axolotl")[0]["path"] == "notes/mqtt.md"
+        assert set(svc.phases.ms) == {"wait", "match", "coverage", "snippet", "links"}
+    finally:
+        svc.index.close()
+
+
 @pytest.mark.skipif(not os.environ.get("WS_SLOW"), reason="set WS_SLOW=1")
 def test_index_30000_files(tmp_path):
     repo = tmp_path / "big"
@@ -1123,6 +1248,13 @@ def test_callers_are_added_and_revoked_without_a_redeploy(env, tmp_path):
     server.should_exit = True
 
 
+def test_python_dash_m_workspace_runs_the_service():
+    """The image's entry point: the package's __main__, which search processes skip (so they don't load the server)."""
+    r = subprocess.run([sys.executable, "-m", "workspace", "--help"], capture_output=True, text=True, timeout=120,
+                       stdin=subprocess.DEVNULL, cwd=Path(__file__).parent.parent)
+    assert r.returncode == 0 and "--stdio" in r.stdout
+
+
 def test_single_instance_lock(tmp_path):
     from workspace.server import single_instance
     fh = single_instance(tmp_path)
@@ -1256,10 +1388,11 @@ def test_search_prefers_a_word_as_written_over_one_sharing_its_stem(env):
 
 def test_search_in_a_large_store_leaves_common_words_out(env, monkeypatch):
     """Over Index.LARGE sections, a word in most sections neither ranks nor costs a pass; a query of nothing
-    else still finds pages, by bm25. A quoted stop word counts."""
+    else still finds pages, by bm25. A quoted stop word counts, and so does a word that is rare as written though
+    its stem is everywhere ('configured' among pages that say 'configure')."""
     monkeypatch.setattr(Index, "LARGE", 0)
-    pages = {f"parts/w{i}.md": f"# Widget {i}\n\nA widget part.\n" for i in range(30)}
-    pages["parts/sprocket.md"] = "# Sprocket\n\nThe widget sprocket fits the frame.\n"
+    pages = {f"parts/w{i}.md": f"# Widget {i}\n\nA widget part to configure.\n" for i in range(30)}
+    pages["parts/sprocket.md"] = "# Sprocket\n\nThe widget sprocket fits the frame, configured.\n"
     _seed_pages(env, pages)
     svc = env["svc"]
     hit = svc.t_search(AGENT, "widget sprocket")[0]
@@ -1267,10 +1400,14 @@ def test_search_in_a_large_store_leaves_common_words_out(env, monkeypatch):
     only = svc.t_search(AGENT, "widget")
     assert len(only) == 10 and "matched" not in only[0]
     assert svc.t_search(AGENT, 'sprocket "the"')[0]["matched"] == ["sprocket", "the"]
+    assert svc.t_search(AGENT, "configured sprocket")[0]["matched"] == ["configured", "sprocket"]
+    assert "matched" not in svc.t_search(AGENT, "configure")[0]           # common as written: left out
+    many = " ".join(f"zz{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(70))
+    assert svc.t_search(AGENT, f"sprocket {many}")[0]["path"] == "parts/sprocket.md"   # past 62 words: no error
 
 
-def test_search_or_alternatives_and_the_unstemmed_index_follow_changes(env):
-    """`a OR b` is one slot that either word fills; the as-written index follows edits and deletes."""
+def test_search_or_alternatives_and_the_page_word_indexes_follow_changes(env):
+    """`a OR b` is one slot that either word fills; the per-page word indexes follow edits and deletes."""
     pages = {"notes/us.md": "# Color palette\n\nThe color palette for charts.\n",
              "notes/uk.md": "# Colour palette\n\nThe colour palette for charts.\n",
              **{f"notes/p{i}.md": f"# Palette {i}\n\n" + "palette " * 9 + "\n" for i in range(6)}}
@@ -1279,13 +1416,15 @@ def test_search_or_alternatives_and_the_unstemmed_index_follow_changes(env):
     hits = svc.t_search(AGENT, "colour OR color palette")
     assert {h["path"] for h in hits[:2]} == {"notes/us.md", "notes/uk.md"}
     assert hits[0]["matched"] == ["colour OR color", "palette"]
-    written = lambda w: idx.db.execute("SELECT count(*) FROM secx WHERE secx MATCH ?", (f'"{w}"',)).fetchone()[0]
-    assert written("colour") == 1
+    pages_with = lambda t, w: idx.db.execute(f"SELECT count(*) FROM {t} WHERE {t} MATCH ?", (f'"{w}"',)).fetchone()[0]
+    written = lambda w: pages_with("pgx", w)
+    assert written("colour") == 1 and pages_with("pg", "colours") == 1
     r = svc.t_read(AGENT, "ws", "notes/uk.md")["revision"]
     r = svc.t_edit(OWNER, "ws", "notes/uk.md", "The colour palette", "The shade palette", r)["revision"]
     assert written("colour") == 1                                          # the title still has it
     svc.t_delete(OWNER, "ws", "notes/uk.md", r)
-    assert written("colour") == 0 and written("shade") == 0
+    assert written("colour") == 0 and written("shade") == 0 and pages_with("pg", "colour") == 0
+    assert pages_with("pg", "palette") == pages_with("pgx", "palette") == 7
 
 
 def test_search_by_filters_alone(env):
@@ -1493,6 +1632,8 @@ def test_mcp_over_http(env, mode, caplog):
     edits = [l for l in lines if l["tool"] == "edit"]
     assert edits[0]["ok"] and edits[0]["store"] == "ws" and edits[0]["path"] == "notes/mqtt.md" and edits[0]["commit"]
     assert not edits[-1]["ok"] and "protected" in edits[-1]["error"]
+    search = [l for l in lines if l["tool"] == "search"][0]
+    assert set(search["phases"]) == {"wait", "match", "coverage", "snippet", "links"}   # ms per phase
     server.should_exit = True
 
 

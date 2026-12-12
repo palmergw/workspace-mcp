@@ -234,11 +234,13 @@ docker run --rm -v "${PWD}:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 python:
 | Path | Contents |
 |---|---|
 | `workspace/server.py` | MCP tools, HTTP endpoints, configuration (`from_env`) |
+| `workspace/__main__.py` | `python -m workspace`, as the image runs it (search processes skip it) |
 | `workspace/store.py` | git, edits, proposals, secret scan, search index |
 | `workspace/auth.py` | callers: JWT, gateway header, direct token |
 | `workspace/registry.py` | the store registry, GitHub App tokens and pull requests |
 | `workspace/cli.py` | `runs`, `history`, `revert`, `garden`, `check` |
 | `provision/` | repo provisioning job, store template, example registry |
+| `bench/` | search speed and ranking-comparison tools (not in the image) |
 
 Tests use local bare repos as the remote and need only git. CI runs them, the slow test and an image build on
 every push.

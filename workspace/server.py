@@ -28,6 +28,9 @@ Config (environment):
   WS_SYNC_SECONDS      how often to pull every store (default 60)
   WS_HEALTH_MAX_AGE    seconds since a store's last good sync before /healthz fails (default max(300, 5 x sync))
   WS_GC_HOURS          hours between `git gc` of each clone (default 24)
+  WS_SEARCH_WORKERS    processes that run searches, started as searches overlap (default: CPUs, at most 8;
+                       0 under --stdio). 0 searches in the request's thread: searches then run one at a time.
+                       Start the service as `python -m workspace` (the image does) so they don't load the server
   WS_MUST_MAX_CHARS    size cap for one page's '## Must' section copied into the instructions (default 1500)
   WS_INSTRUCTIONS_MAX_CHARS  cap for all of it; stores past the cap are summarised (default 12000)
   WS_RULES_DELIVERY    where stores' rules reach agents: instructions, first-call or both (default both). Some
@@ -225,7 +228,7 @@ class Service:
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
                  client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None,
                  instance: str = "default", callers: Callable[[], dict[str, str]] | None = None,
-                 local_email: str = ""):
+                 local_email: str = "", search_workers: int = 0):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
@@ -244,7 +247,8 @@ class Service:
         self.first_sync_done = False        # until then /healthz and /status answer 503 "syncing"
         self.guidance_lock = threading.RLock()
         self.sync_period = 60
-        self.index = Index(index_path)
+        self.index = Index(index_path, workers=search_workers)
+        self.phases = threading.local()     # a search's ms per phase, for its audit record
         self.make_store, self.registry = make_store, registry
         self.registry_health: dict = {}
         self.minted: set[str] = set()       # run IDs issued since start; older ones are found in history
@@ -623,13 +627,19 @@ class Service:
                     demote[n] = d
             except Exception:
                 pass
+        timing = self.phases.ms = {}
         hits = self.index.search(query, names, filters, limit, path, changed_after, changed_before, demote,
-                                 links_to=links_to)
+                                 links_to=links_to, timing=timing)
+        t0 = time.monotonic()
+        heads = {}
         for h in hits:
-            head = self.index.head(h["store"])
+            if h["store"] not in heads:
+                heads[h["store"]] = self.index.head(h["store"])
+            head = heads[h["store"]]
             if head:
                 a, b = (int(x) for x in h["lines"].split("-"))
                 h.update(self.stores[h["store"]].links(h["path"], head, lines=(a, b), heading=h["heading"] or None))
+        timing["links"] = round((time.monotonic() - t0) * 1000, 1)
         return hits
 
     def cap(self, who: Identity) -> int:
@@ -884,6 +894,10 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                 rec["commit"] = r["commit"]
             if err:
                 rec["error"] = err[:200]
+            phases = getattr(svc.phases, "ms", None)
+            if phases:
+                rec["phases"] = phases                # ms: wait, match, coverage, snippet, links
+                svc.phases.ms = None
             audit.info(json.dumps(rec, separators=(",", ":")))
 
     @mcp.tool()
@@ -1175,7 +1189,9 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                   make_store=make_store, registry=registry,
                   rules_delivery=delivery, client_caps=caps,
                   local_user=author[0] if stdio else None, local_email=author[1] if stdio else "",
-                  instance=instance, callers=callers)
+                  instance=instance, callers=callers,
+                  search_workers=int(os.environ.get("WS_SEARCH_WORKERS") or
+                                     (0 if stdio else min(8, os.cpu_count() or 1))))
     return svc, hosts
 
 
@@ -1235,6 +1251,7 @@ def main(argv=None):
         os.environ["WS_STORES"] = ";".join(filter(None, [os.environ.get("WS_STORES", ""), *a.store]))
     lock = single_instance(default_data(a.stdio))
     svc, hosts = from_env(stdio=a.stdio)
+    svc.index.warm()
     period = svc.sync_period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
     gc_every = float(os.environ.get("WS_GC_HOURS", "24")) * 3600
 
@@ -1261,11 +1278,13 @@ def main(argv=None):
     if a.stdio:
         log.info("workspace-mcp %s over stdio for %s; first sync running", VERSION, svc.local_user)
         build_mcp(svc, hosts).run("stdio")
+        svc.index.close()
         lock.close()
         return
     log.info("workspace-mcp %s listening on :8080; first sync running; auth: %s", VERSION, svc.auth.describe())
     uvicorn.run(asgi(svc, build_mcp(svc, hosts)), host="0.0.0.0", port=8080, log_level="warning",
                 proxy_headers=True, forwarded_allow_ips="*")
+    svc.index.close()
     lock.close()
 
 
