@@ -24,7 +24,7 @@ import argparse, asyncio, json, os, re, sys, time
 from pathlib import Path
 
 from . import __version__
-from .store import WIKILINK, heading_anchors, parse_frontmatter
+from .store import WIKILINK, heading_anchors, line_endings, parse_frontmatter
 
 
 def with_client(fn):
@@ -393,7 +393,7 @@ def wikilink_names(root: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
         rel = f.relative_to(root).as_posix()
         if rel.startswith(".git/") or f.is_symlink():
             continue
-        text = f.read_text(errors="replace")
+        text = f.read_bytes().decode("utf-8", "replace")      # as stored: read_text would turn CRLF into LF
         fm = parse_frontmatter(text)
         pages[rel] = {h.lower() for sec, a in heading_anchors(text) for h in (sec["heading"], a)}
         if fm.get("title"):
@@ -412,7 +412,7 @@ def garden(root: Path, budget_kb: float = 20, stale_days: int = 120) -> list[dic
         rel = f.relative_to(root).as_posix()
         if rel.startswith(".git/") or f.is_symlink():
             continue
-        text = f.read_text(errors="replace")
+        text = f.read_bytes().decode("utf-8", "replace")      # as stored: read_text would turn CRLF into LF
         fm = parse_frontmatter(text)
         size = len(text.encode())
         if size > budget_kb * 1024:
@@ -425,6 +425,10 @@ def garden(root: Path, budget_kb: float = 20, stale_days: int = 120) -> list[dic
                     out.append({"path": rel, "issue": "stale", "detail": f"verified {str(v)[:10]}, {int(age)} days ago"})
             except ValueError:
                 out.append({"path": rel, "issue": "bad verified date", "detail": str(v)})
+        if line_endings(text) == "mixed":
+            out.append({"path": rel, "issue": "mixed line endings",
+                        "detail": f"{text.count(chr(13) + chr(10))} CRLF and "
+                                  f"{text.count(chr(10)) - text.count(chr(13) + chr(10))} LF line breaks"})
         if not fm.get("title") and not re.search(r"^# ", text, re.M):
             out.append({"path": rel, "issue": "no title", "detail": "no frontmatter title and no # heading"})
         for target in LINK.findall(text):

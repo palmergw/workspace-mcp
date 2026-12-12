@@ -75,7 +75,7 @@ def load_callers(folder: Path) -> dict[str, str]:
     if not folder.is_dir():
         return out
     for f in sorted(folder.glob("*.yaml")):
-        d = yaml.safe_load(f.read_text()) or {}
+        d = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         name = str(d.get("name") or f.stem) if isinstance(d, dict) else f.stem
         if not isinstance(d, dict) or set(d) - {"name", "token_sha256", "note"}:
             raise ValueError(f"callers/{f.name}: only name, token_sha256 and note are allowed (never the token itself)")
@@ -100,12 +100,12 @@ def load_registry(root: Path) -> list[StoreSpec]:
     """stores/<name>.yaml under root (or root itself as a folder of them), or a single file with `stores: {name: {...}}`.
     A file that doesn't parse stops the load: serving a partial registry would silently drop stores."""
     if root.is_file():
-        doc = yaml.safe_load(root.read_text()) or {}
+        doc = yaml.safe_load(root.read_text(encoding="utf-8")) or {}
         return [_spec(n, d, str(root)) for n, d in sorted((doc.get("stores") or {}).items())]
     folder = root / "stores" if (root / "stores").is_dir() else root
     out = []
     for f in sorted(folder.glob("*.yaml")):
-        d = yaml.safe_load(f.read_text()) or {}
+        d = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         out.append(_spec(str(d.get("name") or f.stem), d, f"{folder.name}/{f.name}"))
     names = [s.name for s in out]
     dupes = {n for n in names if names.count(n) > 1}

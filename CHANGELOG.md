@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **CRLF pages keep their frontmatter.** A page saved with Windows line endings (or a UTF-8 BOM) lost its
+  title, filters, tags and aliases: the frontmatter pattern took only LF. It now takes either, in the store, the
+  importer and the garden. Pages stay byte for byte: `read` shows a CRLF page's lines without the CR and says so
+  (`line_endings`), and `edit` text quoted with plain newlines matches and keeps the page's CRLF. The index
+  schema goes to 6, so the first start rebuilds it and picks up pages indexed without their frontmatter.
+  `garden` reports mixed line endings, and reads files as stored. Config files are read as UTF-8 on Windows too.
+
 ## 2.2.0 (2026-12-11)
 
 A third round of feedback, from a large store (about 16,000 pages) on Docker Desktop.

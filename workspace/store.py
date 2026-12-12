@@ -23,7 +23,16 @@ import yaml
 
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^\s*(```|~~~)")
-FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+# LF or CRLF line endings (pages are kept byte for byte, so a page saved on Windows keeps CRLF), and a UTF-8 BOM.
+FRONTMATTER = re.compile(r"\A\ufeff?---\r?\n(.*?)\r?\n---\r?\n", re.S)
+
+
+def line_endings(text: str) -> str:
+    """'lf', 'crlf' or 'mixed' (or 'lf' for a text with no line breaks)."""
+    crlf = text.count("\r\n")
+    if not crlf:
+        return "lf"
+    return "crlf" if crlf == text.count("\n") else "mixed"
 
 DEFAULT_PROTECTED = ("handbook/",)
 DEFAULT_META_FIELDS = ("tags", "aliases", "owner", "owners", "system", "epic")
@@ -385,7 +394,7 @@ class Store:
         if f.is_symlink():
             raise StoreError(f"store {self.name}: store.yaml is a symlink")
         try:
-            return _manifest_defaults(yaml.safe_load(f.read_text()) if f.exists() else {})
+            return _manifest_defaults(yaml.safe_load(f.read_text(encoding="utf-8")) if f.exists() else {})
         except yaml.YAMLError as e:
             where = getattr(e, "problem_mark", None)
             raise StoreError(f"store {self.name}: store.yaml is not valid YAML"
@@ -430,7 +439,7 @@ class Store:
             if str(e).startswith("no heading"):
                 return ""
             raise
-        return "\n".join(text.split("\n")[lo:hi]).strip()
+        return "\n".join(text.split("\n")[lo:hi]).replace("\r", "").strip()
 
     def budget_bytes(self) -> int:
         return int(float(self.manifest().get("page_budget_kb") or DEFAULT_BUDGET_KB) * 1024)
@@ -980,6 +989,8 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
         raise StoreError("old text is empty; quote the exact text to replace")
     if new is None:
         raise StoreError("new text is missing; give new='' to delete the old text")
+    if line_endings(text) == "crlf" and "\r" not in old + new:
+        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")   # quoted from read, which shows LF
     rows = text.split("\n")
     lo, hi = scope_span(text, heading, lines)
     before, scope, after = "\n".join(rows[:lo - 1]), "\n".join(rows[lo - 1:hi]), "\n".join(rows[hi:])
@@ -997,7 +1008,7 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
 
 # ---- search index -----------------------------------------------------------------------------------------------
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"            # 6: CRLF frontmatter is parsed (pages indexed without it before)
 
 
 def _date_epoch(value: str, field_name: str) -> int:
@@ -1323,8 +1334,9 @@ def read_view(text: str, revision: str, heading: str | None, lines: str | None, 
     total = len(all_lines)
     lo, hi = scope_span(text, heading, lines)
     out, size, last = [], 0, lo - 1
+    crlf = line_endings(text)
     for n in range(lo, hi + 1):
-        row = f"{n:>5}\t{all_lines[n - 1]}"
+        row = f"{n:>5}\t{all_lines[n - 1].removesuffix(chr(13)) if crlf != 'lf' else all_lines[n - 1]}"
         cost = json_size(row) + 2                    # + the escaped newline
         if size + cost > max_chars and out:
             break
@@ -1335,4 +1347,8 @@ def read_view(text: str, revision: str, heading: str | None, lines: str | None, 
            "text": "\n".join(out)}
     if last < hi:
         res["truncated"] = f"stopped at line {last} (size cap); continue with lines='{last + 1}-{hi}'"
+    if crlf != "lf":
+        res["line_endings"] = crlf + (": shown without the CR; quote text with plain newlines, and edit keeps the "
+                                      "page's CRLF" if crlf == "crlf" else ": shown without the CR; edit text that "
+                                      "spans lines may not match")
     return res

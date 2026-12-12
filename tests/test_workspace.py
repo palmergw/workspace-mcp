@@ -10,7 +10,7 @@ import uvicorn
 
 from workspace.auth import Auth
 from workspace.server import BASE_INSTRUCTIONS, Service, asgi, build_mcp
-from workspace.store import Identity, Index, Store, StoreError, blob_hash, find_secrets, read_view
+from workspace.store import Identity, Index, Store, StoreError, blob_hash, find_secrets, read_view, sections
 
 AGENT = Identity("agent-test", client="pytest", session="s1")
 OWNER = Identity("owner", client="pytest", session="s2")
@@ -1159,6 +1159,37 @@ def test_one_version_everywhere(env, capsys):
     assert "image.version" not in (root / "Dockerfile").read_text()
 
 
+@pytest.mark.parametrize("text", ["---\r\ntitle: a\r\nnumber: S-1\r\n---\r\n# a\r\n",
+                                  "\ufeff---\r\ntitle: a\r\nnumber: S-1\r\n---\r\n# a\r\n",
+                                  "---\ntitle: a\nnumber: S-1\n---\n# a\n"], ids=["crlf", "crlf-bom", "lf"])
+def test_frontmatter_with_any_line_ending(text):
+    from workspace.store import parse_frontmatter
+    assert parse_frontmatter(text) == {"title": "a", "number": "S-1"}
+    assert [(x["heading"], x["start"]) for x in sections(text)] == [("a", 5)]
+
+
+def test_crlf_pages_keep_their_frontmatter_and_bytes(env):
+    """A page saved on Windows (CRLF) is indexed with its frontmatter, read without the CRs, and edited with
+    plain newlines while keeping its CRLF."""
+    svc, seed, ws = env["svc"], env["seed"], env["ws"]
+    (seed / "tickets").mkdir()
+    (seed / "tickets/lf.md").write_bytes(b"---\ntitle: LF page\nnumber: S-1\naliases: [plain]\n---\n\n# LF\n")
+    (seed / "tickets/crlf.md").write_bytes(b"---\r\ntitle: CRLF page\r\nnumber: S-2\r\naliases: [windows]\r\n---\r\n"
+                                           b"\r\n# CRLF\r\n\r\nfirst line\r\nsecond line\r\n")
+    commit_all(seed, "tickets"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
+    svc.sync_all()
+    for n, path in (("S-1", "tickets/lf.md"), ("S-2", "tickets/crlf.md")):
+        assert [h["path"] for h in svc.t_search(AGENT, "", filters={"number": n})] == [path]
+    assert [h["title"] for h in svc.t_search(AGENT, "windows")] == ["CRLF page"]       # aliases are indexed
+    r = svc.t_read(AGENT, "ws", "tickets/crlf.md")
+    assert "\r" not in r["text"] and r["line_endings"].startswith("crlf") and "    9\tfirst line" in r["text"]
+    svc.t_edit(SOMEONE, "ws", "tickets/crlf.md", "first line\nsecond line", "line one\nline two\nline three",
+               r["revision"])
+    data = (ws.path / "tickets/crlf.md").read_bytes()
+    assert data.endswith(b"\r\n\r\nline one\r\nline two\r\nline three\r\n") and data.count(b"\n") == data.count(b"\r\n")
+    assert "line_endings" not in svc.t_read(AGENT, "ws", "tickets/lf.md")
+
+
 def test_search_by_filters_alone(env):
     """Look a page up by an ID field without guessing its words."""
     svc, seed = env["svc"], env["seed"]
@@ -1629,13 +1660,22 @@ def test_lock_is_portable(tmp_path, monkeypatch):
     fh.close()
 
 
-def test_garden_report(tmp_path):
+@pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_garden_report(tmp_path, eol):
     from workspace.cli import garden
-    (tmp_path / "a.md").write_text('---\ntitle: A\nverified: "2020-01-01"\n---\n\nsee [b](b.md) and [gone](gone.md)\n')
-    (tmp_path / "b.md").write_text("no title here\n" + "x" * 3000)
-    (tmp_path / "old.md").write_text('---\ntitle: Old\nstatus: retired\nverified: "2020-01-01"\n---\n')
+    put = lambda name, text: (tmp_path / name).write_bytes(text.replace("\n", eol).encode())
+    put("a.md", '---\ntitle: A\nverified: "2020-01-01"\n---\n\nsee [b](b.md) and [gone](gone.md)\n')
+    put("b.md", "no title here\n" + "x" * 3000)
+    put("old.md", '---\ntitle: Old\nstatus: retired\nverified: "2020-01-01"\n---\n')
     issues = {(r["path"], r["issue"]) for r in garden(tmp_path, budget_kb=2)}
     assert issues == {("a.md", "stale"), ("a.md", "broken link"), ("b.md", "over budget"), ("b.md", "no title")}
+
+
+def test_garden_flags_mixed_line_endings(tmp_path):
+    from workspace.cli import garden
+    (tmp_path / "m.md").write_bytes(b"---\r\ntitle: M\r\n---\r\n# M\nhalf and half\r\n")
+    assert [(r["issue"], r["detail"]) for r in garden(tmp_path)] == [("mixed line endings",
+                                                                        "4 CRLF and 1 LF line breaks")]
 
 
 def test_garden_resolves_wikilinks(tmp_path):
@@ -1680,6 +1720,16 @@ def wiki_export(root):
     (root / "Projects/diagram.png").write_bytes(b"\x89PNG")
     (root / ".obsidian").mkdir()
     (root / ".obsidian/app.json").write_text("{}")
+
+
+def test_import_plan_reads_crlf_frontmatter(tmp_path):
+    """An export saved on Windows: CRLF (and a BOM) still give the frontmatter its renames and drops. Imported
+    pages are written with LF, like the rest of the import."""
+    from workspace.cli import prepare_import
+    (tmp_path / "x.md").write_bytes("\ufeff---\r\nid: 9\r\ntitle: X\r\nlast_verified: 2026-03-04T10:20:00Z\r\n---\r\n"
+                                    "\r\n# X\r\n".encode())
+    plan = prepare_import(tmp_path, {"last_verified": "verified"}, {"id"})
+    assert plan["pages"]["x.md"] == "---\ntitle: X\nverified: '2026-03-04'\n---\n\n# X\n"
 
 
 def test_import_a_wiki_export_as_one_run(env, tmp_path, monkeypatch, capsys):
