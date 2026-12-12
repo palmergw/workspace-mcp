@@ -466,6 +466,20 @@ def test_push_failures_are_sorted(stderr, reason):
     assert push_failure(stderr)[0] == reason
 
 
+@pytest.mark.parametrize("stderr,cause", [
+    ("error: cannot run hook\nfatal: detected dubious ownership in repository at '/kb/team.git'\nTo add an exception "
+     "for this directory, call:\n\n\tgit config --global --add safe.directory /kb/team.git\nfatal: Could not read "
+     "from remote repository.", "fatal: detected dubious ownership in repository at '/kb/team.git'"),
+    ("remote: branch is protected\nTo /kb/team.git\n ! [remote rejected] HEAD -> main (pre-receive hook declined)\n"
+     "error: failed to push some refs to '/kb/team.git'", "! [remote rejected] HEAD -> main (pre-receive hook declined)"),
+    ("fatal: unable to access 'https://git.example/kb.git/': Failed to connect to git.example port 443   after 3 ms",
+     "fatal: unable to access 'https://git.example/kb.git/': Failed to connect to git.example port 443 after 3 ms"),
+])
+def test_push_error_detail_is_gits_own_line(stderr, cause):
+    from workspace.store import git_cause
+    assert git_cause(stderr) == cause and "\n" not in git_cause(stderr)
+
+
 def test_push_failures_tell_the_agent_whether_to_retry(env):
     """Only a race is worth retrying; anything else is the operator's to fix, and /healthz says so."""
     svc, ws, bare = env["svc"], env["ws"], env["bare"]
@@ -486,7 +500,8 @@ def test_push_failures_tell_the_agent_whether_to_retry(env):
                                          r"won't help"):
         svc.t_create(AGENT, "ws", "notes/b.md", "# B\n")
     ok, problems = svc.health()
-    assert not ok and "ws: last push failed, permission" in problems[0]
+    assert not ok and problems[0] == ("ws: last push failed, permission (! [remote rejected] HEAD -> main "
+                                      "(pre-receive hook declined))")
     assert svc.status()["stores"]["ws"]["push_reason"] == "permission"
     hook.unlink()
     # network: fetch works, push can't connect
@@ -494,6 +509,7 @@ def test_push_failures_tell_the_agent_whether_to_retry(env):
     with pytest.raises(StoreError, match=r"the remote can't be reached \(network\)"):
         svc.t_create(AGENT, "ws", "notes/c.md", "# C\n")
     assert svc.status()["stores"]["ws"]["push_reason"] == "network"
+    assert svc.health()[1][0].startswith("ws: last push failed, network (fatal: unable to access 'http://127.0.0.1:")
     sh("git", "config", "--unset", "remote.origin.pushurl", cwd=ws.path)
     svc.t_create(AGENT, "ws", "notes/d.md", "# D\n")
     assert svc.health()[0] and svc.status()["stores"]["ws"]["push_reason"] is None

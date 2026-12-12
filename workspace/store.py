@@ -260,6 +260,17 @@ PUSH_FAILURES = [
 ]
 
 
+def git_cause(stderr: str, limit: int = 200) -> str:
+    """git's own one-line reason: its first 'fatal:' line, else the refused ref ('! [remote rejected] ...'), else
+    the first 'error:' line, else the first line; whitespace collapsed, capped at limit."""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    pick = (next((l for l in lines if l.startswith("fatal:")), None)
+            or next((l for l in lines if l.startswith("! [")), None)
+            or next((l for l in lines if l.startswith("error:")), None)
+            or (lines[0] if lines else ""))
+    return re.sub(r"\s+", " ", pick)[:limit]
+
+
 def push_failure(stderr: str) -> tuple[str, str]:
     """(reason, what it means) for git push's error output; reason is race, ownership, permission, network or
     other."""
@@ -485,7 +496,7 @@ class Store:
         if reason == "race":
             self.health["push_races"] = self.health.get("push_races", 0) + 1        # another writer won: benign
             return StoreError(f"push refused: {meaning}; {what}. Re-read the file and redo the change.")
-        self.health.update(push_failed=time.time(), push_reason=reason, push_error=stderr.strip()[-200:])
+        self.health.update(push_failed=time.time(), push_reason=reason, push_error=git_cause(stderr))
         return StoreError(f"the service can't write to store {self.name}: {meaning} ({reason}); {what}. Retrying "
                           f"won't help. Tell the user that the service's operator must fix it (its /status shows "
                           f"the reason).")
