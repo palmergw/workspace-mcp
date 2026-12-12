@@ -11,6 +11,9 @@
 - **A read-only store says why.** `check --write`, `create`/`edit`/`delete` and `stores` (`read_only`) give the
   reason and the fix: no `store.yaml` (copy `provision/store-template/` or add `kind: workspace`), `kind: mirror`,
   another kind, or archived.
+- **Proposals keep a page's bytes.** A proposed edit read the page through a text-mode pipe, which turned a CRLF
+  page into LF (on every OS); on Windows it also stored CRLF while returning the LF revision, so the next
+  proposal in the run was refused as stale. Page content now goes to and from git as bytes.
 - **The whole suite runs on Windows.** Plain `pytest -q` works from the repo root. Tests that need POSIX features
   skip on Windows with the reason; fixture pages are written with LF and git ignores the system config in tests,
   so the suite means the same on every OS; git can't prompt; a test that hangs fails after 300 s

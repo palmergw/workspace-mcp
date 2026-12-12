@@ -343,6 +343,15 @@ class Store:
             raise StoreError(f"git {args[0]} failed: {r.stderr.strip()[-400:]}")
         return r.stdout
 
+    def git_bytes(self, *args: str, env: dict | None = None, input: bytes | None = None) -> bytes:
+        """git for page content: bytes both ways. Text mode turns CRLF into LF on read (every OS) and LF into
+        CRLF on write (Windows), which would change a page and break its revision."""
+        r = subprocess.run(["git", "-C", str(self.path), *args], capture_output=True,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}, input=input)
+        if r.returncode:
+            raise StoreError(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
+        return r.stdout
+
     def ensure_clone(self):
         if not (self.path / ".git").exists():
             if not self.remote:
@@ -713,7 +722,7 @@ class Store:
                     raise StoreError(f"no file {rel!r} in store {self.name}")
                 if revision not in {blob, self._blob_at("HEAD", rel)}:
                     raise self.stale_error(rel, revision or "")
-            old = self.git("cat-file", "blob", blob) if blob else None
+            old = self.git_bytes("cat-file", "blob", blob).decode("utf-8") if blob else None
             text = change(old)
             self._scan(text, old or "")
             idx = Path(tempfile.mkdtemp(prefix="ws-idx-")) / "index"
@@ -723,7 +732,7 @@ class Store:
                 if text is None:
                     self.git("update-index", "--force-remove", "--", rel, env=env)
                 else:
-                    new_blob = self.git("hash-object", "-w", "--stdin", input=text).strip()
+                    new_blob = self.git_bytes("hash-object", "-w", "--stdin", input=text.encode()).decode().strip()
                     self.git("update-index", "--add", "--cacheinfo", f"100644,{new_blob},{rel}", env=env)
                 tree = self.git("write-tree", env=env).strip()
             finally:

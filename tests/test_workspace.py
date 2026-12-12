@@ -1197,6 +1197,13 @@ def test_crlf_pages_keep_their_frontmatter_and_bytes(env):
     data = (ws.path / "tickets/crlf.md").read_bytes()
     assert data.endswith(b"\r\n\r\nline one\r\nline two\r\nline three\r\n") and data.count(b"\n") == data.count(b"\r\n")
     assert "line_endings" not in svc.t_read(AGENT, "ws", "tickets/lf.md")
+    # a proposal (git plumbing, not the work tree) keeps the CRLF too, and returns the revision it stored
+    p = svc.t_edit(SOMEONE, "ws", "tickets/crlf.md", "line three", "line 3",
+                   svc.t_read(AGENT, "ws", "tickets/crlf.md")["revision"], propose=True)
+    blob = subprocess.run(["git", "-C", str(env["bare"]), "cat-file", "blob", f"{p['branch']}:tickets/crlf.md"],
+                          capture_output=True, check=True).stdout
+    assert blob.endswith(b"line two\r\nline 3\r\n") and blob.count(b"\n") == blob.count(b"\r\n")
+    assert p["revision"] == blob_hash(blob)
 
 
 def test_search_by_filters_alone(env):
