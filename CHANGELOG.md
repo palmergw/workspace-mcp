@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`check --stdio` on Windows:** a quoted interpreter path (`"C:/Program Files/..."`) works, and the command can
+  follow `--` as separate arguments: `check --write --stdio -- python -m workspace.server ...`. CI runs the stdio
+  tests on Windows.
 - **Rules reach every client.** The full stores' rules also come back in `store_rules` with a caller and
   client's first call of any tool, since some clients (Copilot CLI) drop server instructions. A summary store's rules
   come with the first call of any tool that names it. `WS_RULES_DELIVERY=instructions|first-call|both` (default

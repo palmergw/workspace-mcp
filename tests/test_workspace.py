@@ -1390,11 +1390,23 @@ def test_personal_instance_over_stdio(tmp_path, monkeypatch, capsys):
     for k in [k for k in os.environ if k.startswith(("WS_TOKEN", "WS_GATEWAY", "WS_JWT", "WS_STORES"))]:
         monkeypatch.delenv(k)
     with pytest.raises(SystemExit) as done:
-        cli.main(["check", "--write", "--stdio", f"{sys.executable} -m workspace.server --stdio --store me={bare}"])
+        cli.main(["check", "--write", "--stdio", f'"{sys.executable}" -m workspace.server --stdio --store me={bare}'])
     out = capsys.readouterr().out
     assert done.value.code == 0, out
     assert "all checks passed" in out and "/livez" not in out
     assert remote_log(bare)[1].startswith("pat|workspace-check|Edit")
+
+
+def test_stdio_command_forms():
+    """Windows paths with spaces are quoted; posix=False shlex keeps the quotes, which made the path unfindable."""
+    from workspace.cli import split_command, stdio_command
+    win = split_command('"C:/Program Files/Python313/python.exe" -m workspace.server --stdio --store me=C:\\kb\\me.git',
+                        windows=True)
+    assert win == ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio", "--store",
+                   "me=C:\\kb\\me.git"]
+    assert split_command("'/opt/my py/bin/python' -m x", windows=False) == ["/opt/my py/bin/python", "-m", "x"]
+    argv = ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio"]
+    assert stdio_command("", ["--", *argv]) == argv                 # check --stdio -- CMD ARGS...
 
 
 def test_lock_is_portable(tmp_path, monkeypatch):

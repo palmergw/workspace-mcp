@@ -28,6 +28,22 @@ jobs:
           git config --global user.name ci && git config --global user.email ci@invalid
           /tmp/venv/bin/python -m pytest -q tests
 
+  windows:
+    # The personal (stdio) instance on native Windows: quoted interpreter paths, the msvcrt lock, '/' paths.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests
+        shell: bash
+        run: |
+          python -m venv venv
+          venv/Scripts/python -m pip install -q -r requirements-dev.txt
+          git config --global user.name ci && git config --global user.email ci@invalid
+          venv/Scripts/python -m pytest -q tests -k "stdio or portable or command"
+
   image:
     needs: test
     if: github.event_name != 'pull_request'

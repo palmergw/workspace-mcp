@@ -5,7 +5,7 @@
   python -m workspace.cli revert  --store S (--run ID | --commits C [C ...]) [--yes]
   python -m workspace.cli garden  CLONE [--budget-kb 20] [--stale-days 120] [--json]
   python -m workspace.cli check   [--store S] [--write [--folder _checks]]     after a deploy: exit 0 if all pass
-                                  [--stdio "python -m workspace.server --stdio --store me=URL"]
+                                  [--stdio -- python -m workspace.server --stdio --store me=URL]
   python -m workspace.cli reviews --store S [--done KEY]                     what agents asked people to look at
   python -m workspace.cli import  EXPORT --store S [--into FOLDER] [--map a=b,...] [--drop x,y] [--dry-run] [--yes]
 
@@ -121,6 +121,24 @@ def cmd_reviews(a):
               f"Mark one done: reviews --store {a.store} --done KEY")
 
 
+def split_command(cmd: str, windows: bool = os.name == "nt") -> list[str]:
+    """A command line as one string -> argv. On Windows shlex keeps quote characters (posix=False, so that
+    backslashes survive), so a quoted path such as "C:/Program Files/Python313/python.exe" loses its quotes here."""
+    import shlex
+    if not windows:
+        return shlex.split(cmd)
+    return [t[1:-1] if len(t) > 1 and t[0] == t[-1] and t[0] in "\"'" else t for t in shlex.split(cmd, posix=False)]
+
+
+def stdio_command(stdio: str, rest: list[str]) -> list[str]:
+    """check --stdio -- CMD ARGS... (the command as separate arguments: no quoting rules), or --stdio "CMD ARGS"."""
+    rest = rest[1:] if rest[:1] == ["--"] else rest
+    cmd = rest or (split_command(stdio) if stdio else [])
+    if not cmd:
+        sys.exit('give the command: check --stdio -- python -m workspace.server --stdio --store me=URL')
+    return cmd
+
+
 def http_checks(url: str, ok):
     """What only the HTTP service has: its health endpoints, and refusing a caller without a credential."""
     import httpx2 as httpx
@@ -149,10 +167,9 @@ def cmd_check(a):
         if not cond:
             fails.append(name)
 
-    if a.stdio:
-        import shlex
+    if a.stdio is not None:
         from mcp.client.stdio import StdioServerParameters, stdio_client
-        cmd = shlex.split(a.stdio, posix=os.name != "nt")
+        cmd = stdio_command(a.stdio, a.command)
         transport = lambda: stdio_client(StdioServerParameters(command=cmd[0], args=cmd[1:], env=dict(os.environ)))
     else:
         url = os.environ.get("WS_URL", "http://localhost:8080/mcp")
@@ -438,7 +455,10 @@ def main(argv=None):
     p.set_defaults(fn=cmd_reviews)
     p = sub.add_parser("check"); p.add_argument("--store"); p.add_argument("--write", action="store_true")
     p.add_argument("--folder", default="_checks")
-    p.add_argument("--stdio", metavar="COMMAND", help="start this personal instance and check it over stdio")
+    p.add_argument("--stdio", nargs="?", const="", metavar="COMMAND",
+                   help="start a personal instance and check it over stdio: --stdio -- CMD ARGS... (or one quoted "
+                        "string)")
+    p.add_argument("command", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_check)
     a = ap.parse_args(argv)
     a.fn(a)
