@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 (2026-12-11)
+
+From evaluating it as a replacement for a hosted agent wiki: every client gets the rules and readable results, people get
+links, review requests and personal instances, and an existing wiki can be moved in.
 
 - **`check --stdio` on Windows:** a quoted interpreter path (`"C:/Program Files/..."`) works, and the command can
   follow `--` as separate arguments: `check --write --stdio -- python -m workspace.server ...`. CI runs the stdio

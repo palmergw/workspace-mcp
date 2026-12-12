@@ -9,7 +9,7 @@ COPY docker/gitconfig /etc/gitconfig
 COPY workspace ./workspace
 USER 65534:65534
 ENV WS_DATA=/data
-LABEL org.opencontainers.image.title=workspace-mcp org.opencontainers.image.version=2.0.0
+LABEL org.opencontainers.image.title=workspace-mcp org.opencontainers.image.version=2.1.0
 EXPOSE 8080
 # /livez: the process answers and can still start git (unreaped git helpers once exhausted the PID limit).
 # /healthz is stricter (every store synced recently, no failing push) and is for monitoring, not for Docker: a

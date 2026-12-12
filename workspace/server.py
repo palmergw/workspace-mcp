@@ -60,7 +60,7 @@ from .store import Identity, Index, Store, StoreError, apply_edit, heading_ancho
 
 log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
 Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
