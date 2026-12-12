@@ -7,6 +7,9 @@
   `syncing` with progress (files indexed so far), tools on that store say "still syncing, retry in N s", and the
   log reports progress every 1000 files or 10 s. A first index is committed in chunks, so searches of the other
   stores aren't held up. `cli check` waits for the first sync (`--wait`).
+- **Docs: keep `/data` on a Docker volume.** The quick start puts `/data` on a named volume (with the `chown`
+  step and `nocopy` mount that `--user` needs), and the README and operations guide say why: on a Docker Desktop bind mount a 16,000-page
+  store took 15 minutes to sync and seconds per call. The "not writable" error gives the `chown` command.
 
 ## 2.1.1 (2026-12-11)
 

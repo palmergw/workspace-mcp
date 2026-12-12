@@ -106,15 +106,19 @@ Agents search it beside the workspaces but can't write to it.
    git -C /tmp/kb/seed add -A && git -C /tmp/kb/seed commit -qm "New store" && git -C /tmp/kb/seed push -q origin HEAD:main
    ```
 
-2. Build the image and run it as you, so it can push to the repo in your folder. Its data goes in a folder you
-   own too. (On Docker Desktop, bind mounts look owned by root inside the container; the image's git config
-   trusts repos under `/kb` and `/data` for that reason, so keep local remotes under `/kb`.)
+2. Build the image and run it as you, so it can push to the repo in your folder. Its data (clones and search
+   index) goes on a Docker volume, not a folder on your machine: see [the data volume](#the-data-volume). A new
+   volume belongs to the image's user, so give it to yours first (`nocopy` stops Docker from copying the image's
+   ownership back onto the empty volume at the next start). (On Docker Desktop, bind mounts look owned by
+   root inside the container; the image's git config trusts repos under `/kb` and `/data` for that reason, so
+   keep local remotes under `/kb`.)
 
    ```sh
    docker build -t workspace-mcp .
-   mkdir -p /tmp/kb/data
+   docker volume create kb-data
+   docker run --rm --user 0 -v kb-data:/data:nocopy --entrypoint chown workspace-mcp "$(id -u):$(id -g)" /data
    docker run -d --name kb --init -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
-     -v /tmp/kb:/kb -v /tmp/kb/data:/data \
+     -v /tmp/kb:/kb -v kb-data:/data:nocopy \
      -e WS_STORES="team=file:///kb/team.git" -e WS_TOKEN_ME="$(openssl rand -hex 24 | tee /tmp/kb/token)" \
      workspace-mcp
    ```
@@ -162,6 +166,18 @@ connected to your client under its own name.
 MCP gateway. [`examples/docker-compose.yml`](examples/docker-compose.yml) is a complete starting point. Keep
 `init: true`, so git's helper processes are reaped. Run exactly one process per data volume (a lock enforces
 this). To scale, shard stores across instances.
+
+**The data volume.** Put `/data` on a Docker-managed volume (`docker volume create`, or a named volume in
+compose), never a host folder (bind mount) on Docker Desktop for Windows or macOS. It holds the clones and the
+search index, which git and SQLite read and write file by file, and Docker Desktop passes a host folder through a
+slow file share. Measured on one store of about 16,000 pages: on a Windows bind mount the first sync took 15
+minutes and calls took 1.4 to 33 s; on a volume, 14 s and about 0.3 s. The volume is only a cache that git can
+rebuild, so it needs no backup. A new volume belongs to the image's user (uid 65534). The service runs as that
+user by default, so it just works. If you run it with `--user`, give the volume to that user first, and mount it
+with `nocopy` (compose: `volume: {nocopy: true}`), because while the volume is empty Docker copies the image's
+ownership back onto it at every start:
+`docker run --rm --user 0 -v kb-data:/data:nocopy --entrypoint chown <image> <uid>:<gid> /data`. Otherwise the
+service stops at start with "/data is not writable by uid N".
 
 **Access.** The service is not an access boundary. An MCP gateway in front of it decides who may connect and
 which tools each caller may use; a read-only role, for example, gets `stores`, `search`, `read`, `list` and

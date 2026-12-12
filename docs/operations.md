@@ -192,6 +192,11 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
 
 - **One process per data volume** (a lock in `WS_DATA`). To scale, shard stores across instances; never run two
   instances on one volume.
+- **`/data` on a Docker-managed volume, not a host bind mount** on Docker Desktop (Windows, macOS): the host
+  file share makes git and SQLite many times slower (one store of about 16,000 pages: first sync 15 minutes and
+  calls of 1.4 to 33 s on a Windows bind mount; 14 s and about 0.3 s on a volume). A new volume belongs to the
+  image's user (uid 65534); to run with `--user`, `chown` the volume to that user first and mount it with
+  `nocopy` (see the README's quick start and "The data volume"). On Linux a bind mount is fine.
 - **Writes** take about 3 s at the median (fetch, commit, push), so one repo takes about 20 writes a minute. When
   two writers race, the loser is told to re-read. A race isn't counted as a push failure.
 - **Index:** SQLite FTS5 at `WS_DATA/index/index.sqlite`, refreshed from the git diff after each write and sync.

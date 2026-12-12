@@ -570,7 +570,8 @@ class Service:
         out = []
         for s in self.stores.values():
             if not self.ready(s):
-                out.append({"store": s.name, "syncing": self.not_ready(s), "writable": False})
+                failed = s.health.get("sync_failed") and not s.health.get("phase")
+                out.append({"store": s.name, "error" if failed else "syncing": self.not_ready(s), "writable": False})
                 continue
             try:
                 m = s.manifest()
@@ -1189,8 +1190,10 @@ def single_instance(data: Path):
         fh = open(data / ".lock", "a+")
     except PermissionError:
         uid = f"uid {os.getuid()}" if hasattr(os, "getuid") else "this user"
-        raise SystemExit(f"{data} is not writable by {uid}: give the volume to that user (the image runs as "
-                         f"65534), or mount a folder the --user you run as owns")
+        raise SystemExit(f"{data} is not writable by {uid}: give the volume to that user (a new volume belongs "
+                         f"to the image's user, 65534): docker run --rm --user 0 -v <volume>:{data}:nocopy "
+                         f"--entrypoint chown <image> <uid>:<gid> {data}, and mount it with :nocopy (README: the "
+                         f"data volume)")
     if not _try_lock(fh):
         fh.close()
         raise SystemExit(f"another workspace-mcp holds {data / '.lock'}")

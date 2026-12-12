@@ -1187,6 +1187,18 @@ def test_first_sync_runs_behind_a_live_listener(env, tmp_path, caplog):
     server.should_exit = True
 
 
+def test_a_failed_first_sync_is_reported_not_waited_for(env, tmp_path):
+    bad = Store("bad", tmp_path / "svc-bad" / "bad", str(tmp_path / "missing.git"))
+    svc = Service({"bad": bad, "ws": env["ws"]}, env["svc"].auth)
+    svc.sync_all()
+    entry = next(x for x in svc.t_stores(AGENT) if x["store"] == "bad")
+    assert "syncing" not in entry and entry["error"].startswith("store bad is not available: its first sync failed")
+    ok, problems = svc.health()
+    assert not ok and problems[0].startswith("bad: no good sync for ever") and svc.status()["phase"] == "ready"
+    with pytest.raises(StoreError, match="first sync failed"):
+        svc.t_list(AGENT, "bad")
+
+
 def discover(url, token="tok-agent"):
     meta = {"io.modelcontextprotocol/clientInfo": {"name": "pytest", "version": "1"},
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
