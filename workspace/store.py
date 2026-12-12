@@ -726,6 +726,52 @@ class Store:
             self.pull()
             return self._write_locked(who, rel, text, expected, message, must_not_exist, review)
 
+    def create_many(self, who: Identity, files: list[dict], review: str | None = None) -> dict:
+        """Create many pages as one commit and one push (an import). A page that can't be created (bad or
+        protected path, already there, looks like a secret, named twice) is listed in `refused` with the reason;
+        the rest are created. Nothing is created if none can be."""
+        self.require_write()
+        created, refused, seen = [], [], set()
+        with self.lock:
+            self.pull()
+            m = self.manifest()
+            for f in files:
+                path, content = str(f.get("path") or ""), f.get("content")
+                try:
+                    rel = self.rel(path)
+                    if self.is_protected(rel, m):
+                        raise StoreError(f"{rel} is protected: propose it with a single create and propose=true")
+                    if rel in seen:
+                        raise StoreError("named twice in this call")
+                    if (self.path / rel).exists():
+                        raise StoreError(f"{rel} already exists; read it and use edit")
+                    if not isinstance(content, str):
+                        raise StoreError("content is missing")
+                    content = content if content.endswith("\n") else content + "\n"
+                    self._scan(content, "")
+                except StoreError as e:
+                    refused.append({"path": path, "error": str(e)})
+                    continue
+                seen.add(rel)
+                created.append((rel, content))
+            if not created:
+                raise StoreError("nothing created: " + "; ".join(f"{r['path']}: {r['error']}" for r in refused[:5]))
+            try:
+                for rel, content in created:
+                    (self.path / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (self.path / rel).write_text(content)
+                self.git("add", "--", *[rel for rel, _ in created])
+                note = self.review_note(review)
+                commit = self._commit(who, f"Create {len(created)} pages",
+                                      f"\nReview-Requested: {note}" if note else "")
+            except StoreError:
+                self.git("reset", "-q", "--hard", f"origin/{self.branch}" if self.remote else "HEAD", check=False)
+                self.git("clean", "-q", "-fd", "--", *[rel for rel, _ in created], check=False)
+                raise
+        return {"commit": commit[:12], "created": [{"path": rel, "revision": blob_hash(c.encode())}
+                                                   for rel, c in created],
+                "refused": refused, **self.commit_url(commit)}
+
     # ---- review requests ---------------------------------------------------------------------
     def reviews(self, depth: int = 1000) -> list[dict]:
         """Open review requests, newest first. A write with review="..." records a Review-Requested: trailer; the

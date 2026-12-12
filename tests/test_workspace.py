@@ -1551,7 +1551,7 @@ def test_import_a_wiki_export_as_one_run(env, tmp_path, monkeypatch, capsys):
     assert index.startswith("---\ntitle: Projects\nverified: '2026-03-04'\n---\n") and "slug" not in index
     billing = ws.read_raw("wiki/Projects/Billing.md")[0]
     assert "updated: '2026-01-09'" in billing and "permalink" not in billing and "::: warning" in billing
-    assert {c["run"] for c in svc.t_history(OWNER, "ws", limit=2)} == {run}
+    assert svc.t_history(OWNER, "ws", limit=1)[0]["run"] == run                 # one commit for the import
     cli.main(["revert", "--store", "ws", "--run", run, "--yes"])               # undone as a unit
     assert not (ws.path / "wiki").exists()
     bad = tmp_path / "bad.zip"
@@ -1559,6 +1559,49 @@ def test_import_a_wiki_export_as_one_run(env, tmp_path, monkeypatch, capsys):
         z.writestr("../evil.md", "# Evil\n")
     with pytest.raises(SystemExit, match="outside the import folder"):
         cli.main(["import", str(bad), "--store", "ws", "--dry-run"])
+    server.should_exit = True
+
+
+def test_create_many_pages_in_one_commit(env):
+    svc, ws = env["svc"], env["ws"]
+    a = Identity("agent-test", "pytest", run="bulk~abc123")
+    before = len(remote_log(env["bare"]))
+    r = svc.t_create(a, "ws", None, None, files=[
+        {"path": "bulk/a.md", "content": "# A"}, {"path": "bulk/b.md", "content": "# B\n"},
+        {"path": "notes/mqtt.md", "content": "# exists"}, {"path": "handbook/x.md", "content": "# X"},
+        {"path": "bulk/a.md", "content": "# again"}, {"path": "bulk/key.md", "content": "AKIA" + "ABCDEFGHIJKLMNOP"},
+        {"path": "bulk/c.txt", "content": "no"}])
+    assert [c["path"] for c in r["created"]] == ["bulk/a.md", "bulk/b.md"]
+    assert {x["path"]: x["error"].split(":")[0] for x in r["refused"]} == {
+        "notes/mqtt.md": "notes/mqtt.md already exists; read it and use edit".split(":")[0],
+        "handbook/x.md": "handbook/x.md is protected", "bulk/a.md": "named twice in this call",
+        "bulk/key.md": "refused", "bulk/c.txt": "bad path 'bulk/c.txt'"}
+    assert len(remote_log(env["bare"])) == before + 1 and remote_log(env["bare"])[0].endswith("|Create 2 pages")
+    assert [f["path"] for f in svc.index.listing("ws", "bulk/")] == ["bulk/a.md", "bulk/b.md"]
+    with pytest.raises(StoreError, match="nothing created"):
+        svc.t_create(a, "ws", None, None, files=[{"path": "bulk/a.md", "content": "# A"}])
+    svc.t_revert(a, "ws", undo_run="bulk~abc123")
+    assert not (ws.path / "bulk").exists()
+
+
+def test_import_of_500_pages_is_a_few_commits(env, tmp_path, monkeypatch, capsys):
+    from workspace import cli
+    src = tmp_path / "big"
+    for i in range(500):
+        (src / f"space/{i // 50:02d}").mkdir(parents=True, exist_ok=True)
+        (src / f"space/{i // 50:02d}/page-{i}.md").write_text(f"---\ntitle: Page {i}\n---\n\n# Page {i}\n\nBody {i}.\n")
+    server, base = serve(env["svc"])
+    monkeypatch.setenv("WS_URL", base + "/mcp")
+    monkeypatch.setenv("WS_TOKEN", "tok-owner")
+    before = len(remote_log(env["bare"]))
+    t0 = time.monotonic()
+    cli.main(["import", str(src), "--store", "ws", "--batch", "200", "--yes"])
+    took = time.monotonic() - t0
+    out = capsys.readouterr().out
+    assert "imported 500 page(s)" in out and len(remote_log(env["bare"])) - before == 3 and took < 20, (out, took)
+    run = re.search(r"as run (import-\d+~[0-9a-f]{6})", out).group(1)
+    cli.main(["revert", "--store", "ws", "--run", run, "--yes"])
+    assert not (env["ws"].path / "space").exists()
     server.should_exit = True
 
 

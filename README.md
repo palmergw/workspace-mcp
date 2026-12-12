@@ -35,7 +35,7 @@ volume is only a cache that git can rebuild.
 | `read` | A whole page, one section (`heading=`) or lines (`lines='40-80'`), with a `revision` |
 | `list` | Files under a folder, with titles, sizes and dates |
 | `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit |
-| `create`, `delete` | Adds or removes a page |
+| `create`, `delete` | Adds or removes a page; `create` with `files=[...]` adds up to 500 pages in one commit |
 | `history` | Recent commits by page, author or run |
 | `revert` | Undoes commits or a whole run as one new commit |
 | `reviews` | What agents asked people to look at, and open proposals; `done=` marks a request reviewed |
@@ -75,7 +75,8 @@ volume is only a cache that git can rebuild.
   last_verified=verified --drop id,slug,permalink --dry-run` reports what it would do: folder pages it moves to
   `<folder>/index.md`, block syntax the store won't render (`:::` blocks, `{{macros}}`, embeds), files it skips,
   and pages it holds back because they look like they hold a secret. Without `--dry-run` it creates the pages as
-  one run (`revert --run` undoes the import), with frontmatter dates as `YYYY-MM-DD`. Then run `garden`.
+  one run, 200 pages per commit (`--batch`); `revert --run` undoes the import. Frontmatter dates become
+  `YYYY-MM-DD`. Then run `garden`.
 - **Owners change protected pages by merging a pull request.** That covers `store.yaml`, `handbook/` and the rules
   pages.
 

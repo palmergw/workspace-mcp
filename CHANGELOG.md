@@ -12,6 +12,9 @@
   registry filter, and that a bad registry or caller file reaches `/healthz` only after `WS_HEALTH_MAX_AGE`.
 - **Personal instances author as the person:** without `WS_USER`, commits carry git's `user.name` and `user.email`
   (was `<login>@workspace.invalid`). `WS_USER_EMAIL` goes with `WS_USER`.
+- **Bulk create, fast imports.** `create` takes `files=[{path, content}, ...]` (up to 500) and commits them once;
+  pages it can't create come back in `refused` with the reason. `cli import` uses it, 200 pages per commit
+  (`--batch`): 500 pages take 3 commits and about a second, where it was one commit and push per page.
 - **Rules reach every client.** The full stores' rules also come back in `store_rules` with a caller and
   client's first call of any tool, since some clients (Copilot CLI) drop server instructions. A summary store's rules
   come with the first call of any tool that names it. `WS_RULES_DELIVERY=instructions|first-call|both` (default

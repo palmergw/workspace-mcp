@@ -654,8 +654,22 @@ class Service:
         self.after_write(s)
         return self.with_rules(who, [s.name], r)
 
-    def t_create(self, who, store, path, content, propose=False, review=None):
+    MAX_FILES = 500
+
+    def t_create(self, who, store, path, content, propose=False, review=None, files=None):
         s = self.store(store)
+        if files is not None:
+            if path or content or propose:
+                raise StoreError("give path and content, or files=[{path, content}, ...], not both; proposals take "
+                                 "one page at a time")
+            files = [f if isinstance(f, dict) else f.model_dump() for f in files]
+            if not files or len(files) > self.MAX_FILES:
+                raise StoreError(f"files takes 1 to {self.MAX_FILES} pages per call")
+            r = {"store": s.name, **s.create_many(who, files, review)}
+            self.after_write(s)
+            return self.with_rules(who, [s.name], r)
+        if path is None or content is None:
+            raise StoreError("give path and content (or files=[{path, content}, ...])")
         content = content if content.endswith("\n") else content + "\n"
         if propose and review:
             raise StoreError("a proposal is reviewed in its pull request; drop review=")
@@ -690,6 +704,13 @@ class Service:
         r = s.revert(who, commit, session, since, commits, undo_run)
         self.after_write(s)
         return r
+
+
+class NewPage(BaseModel):
+    """One page inside create's `files`."""
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(description="relative .md path")
+    content: str = Field(description="the page, frontmatter first")
 
 
 class Replacement(BaseModel):
@@ -825,14 +846,16 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         review, label=run, store=store, path=path)
 
     @mcp.tool()
-    def create(ctx: Context, store: str, path: str, content: str, run: str | None = None,
-               propose: bool = False, review: str | None = None) -> dict:
+    def create(ctx: Context, store: str, path: str | None = None, content: str | None = None, run: str | None = None,
+               propose: bool = False, review: str | None = None, files: list[NewPage] | None = None) -> dict:
         """Create a new .md file (refused if it exists). Start with frontmatter (title, type, status, verified)
         and a '## Status' section if it tracks something that changes. `run`: your task's run ID (or a label on
         your first write). propose=true: open a pull request instead (needed under a protected folder).
-        review='<what to check>': ask a person to look at this run's changes (listed by `reviews`)."""
-        return run_tool(ctx, "create", svc.t_create, store, path, content, propose, review, label=run, store=store,
-                        path=path)
+        review='<what to check>': ask a person to look at this run's changes (listed by `reviews`).
+        files=[{path, content}, ...] (up to 500): create many pages as one commit, e.g. an import; pages that can't
+        be created are listed in `refused` with the reason."""
+        return run_tool(ctx, "create", svc.t_create, store, path, content, propose, review, files, label=run,
+                        store=store, path=path)
 
     @mcp.tool()
     def delete(ctx: Context, store: str, path: str, revision: str, run: str | None = None,

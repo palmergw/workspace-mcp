@@ -7,7 +7,8 @@
   python -m workspace.cli check   [--store S] [--write [--folder _checks]]     after a deploy: exit 0 if all pass
                                   [--stdio -- python -m workspace.server --stdio --store me=URL]
   python -m workspace.cli reviews --store S [--done KEY]                     what agents asked people to look at
-  python -m workspace.cli import  EXPORT --store S [--into FOLDER] [--map a=b,...] [--drop x,y] [--dry-run] [--yes]
+  python -m workspace.cli import  EXPORT --store S [--into FOLDER] [--map a=b,...] [--drop x,y] [--batch 200]
+                                  [--dry-run] [--yes]
 
 runs/history/revert/reviews/import talk to the service over MCP as you: set WS_URL (default http://localhost:8080/mcp) and
 WS_TOKEN (your gateway credential, or a direct token at home). revert lists what it will undo and asks first.
@@ -342,14 +343,19 @@ def cmd_import(a):
         sys.exit("not imported")
     run, done, failed = f"import-{time.strftime('%Y%m%d')}", 0, []
 
+    pages, a.batch = list(plan["pages"].items()), max(1, min(a.batch, 500))
+
     async def go(c):
         nonlocal run, done
-        for path, content in plan["pages"].items():
-            r = await c.call_tool("create", {"store": a.store, "path": path, "content": content, "run": run})
+        for i in range(0, len(pages), a.batch):
+            batch = [{"path": p, "content": t} for p, t in pages[i:i + a.batch]]
+            r = await c.call_tool("create", {"store": a.store, "files": batch, "run": run})
             if r.is_error:
-                failed.append((path, r.content[0].text))
+                failed.extend((f["path"], r.content[0].text) for f in batch)
                 continue
-            run, done = json.loads(r.content[0].text).get("run", run), done + 1
+            out = json.loads(r.content[0].text)
+            run, done = out.get("run", run), done + len(out["created"])
+            failed.extend((x["path"], x["error"]) for x in out["refused"])
     with_client(go)
     for path, err in failed:
         print(f"failed        {path}: {err}")
@@ -449,6 +455,7 @@ def main(argv=None):
     p.add_argument("--store", required=True); p.add_argument("--into", help="folder in the store to import under")
     p.add_argument("--map", help="rename frontmatter fields: old=new,...")
     p.add_argument("--drop", help="frontmatter fields to drop: a,b,...")
+    p.add_argument("--batch", type=int, default=200, help="pages per commit (at most 500)")
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true")
     p.set_defaults(fn=cmd_import)
     p = sub.add_parser("reviews"); p.add_argument("--store", required=True); p.add_argument("--done")
