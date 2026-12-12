@@ -14,6 +14,12 @@
   the matching pages, newest first, so an agent can look a page up by an ID field (`{"number": "S-1042"}`)
   without guessing words. A query with no searchable words (one letter) counts as none. `filter` is accepted
   as another name for `filters`.
+- **Push failure detail** prefers the server's own reason (`remote: error: ...`, e.g. a branch rule) over the
+  refused ref, and a long line is cut at a word, marked `…`.
+- **Empty instance:** `/healthz` and the startup warning say "no stores configured for instance X" and list the
+  instances the registry does define.
+- **Personal instance author:** a store's local repo config (`user.name`, `user.email`) is read before the
+  global one.
 
 ## 2.1.1 (2026-12-11)
 

@@ -461,8 +461,9 @@ class Service:
         """Why an instance serves no stores, when the registry says."""
         info = getattr(self.registry, "info", None) or {}
         if info.get("total"):
-            return (f"registry has {info['total']} entries, 0 for instance {self.instance!r} (WS_INSTANCE is also "
-                    f"the registry filter: entries need `instance: {self.instance}`)")
+            return (f"no stores configured for instance {self.instance!r}: the registry has {info['total']} "
+                    f"entries, for instance(s) {', '.join(info.get('instances') or [])} (WS_INSTANCE is also the "
+                    f"registry filter: an entry needs `instance: {self.instance}`)")
         return "no stores configured: set WS_REGISTRY or WS_STORES"
 
     def syncing(self) -> list[str]:
@@ -478,7 +479,7 @@ class Service:
         if syncing:
             return False, ["syncing: " + p for p in syncing]
         if not self.stores and (not self.registry or self.registry_health.get("ok")):
-            problems.append(f"no stores served: {self.empty_reason()}")
+            problems.append(self.empty_reason())
         for s in self.stores.values():
             ok = s.health.get("sync_ok", 0)
             if now - ok > self.health_max_age:
@@ -1046,21 +1047,25 @@ def default_data(stdio: bool) -> Path:
     return Path(base) / "workspace-mcp"
 
 
-def local_author() -> tuple[str, str]:
-    """A personal instance's author: WS_USER (and WS_USER_EMAIL), else git's user.name and user.email (system and
-    global config, as for the person's own commits), else the login name."""
+def local_author(repos: list[str] = ()) -> tuple[str, str]:
+    """A personal instance's author: WS_USER (and WS_USER_EMAIL), else git's user.name and user.email as the
+    person's own commits would get them (the config of a store's local repo, then global and system), else the
+    login name."""
     if os.environ.get("WS_USER"):
         return os.environ["WS_USER"], os.environ.get("WS_USER_EMAIL", "")
     import tempfile
 
-    def get(key):
+    def get(key, where):
         try:
             return subprocess.run(["git", "config", "--get", key], capture_output=True, text=True, timeout=10,
-                                  cwd=tempfile.gettempdir()).stdout.strip()
+                                  cwd=where).stdout.strip()
         except Exception:
             return ""
-    name = get("user.name")
-    return (name, get("user.email")) if name else (getpass.getuser(), "")
+    for where in [*[r for r in repos if os.path.isdir(r)], tempfile.gettempdir()]:
+        name = get("user.name", where)
+        if name:
+            return name, get("user.email", where)
+    return getpass.getuser(), ""
 
 
 def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
@@ -1118,7 +1123,8 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                 return mine(load_registry(Path(src)))
 
         def mine(specs: list[StoreSpec]) -> list[StoreSpec]:
-            registry.info = {"total": len(specs), "instance": sum(s.instance == instance for s in specs)}
+            registry.info = {"total": len(specs), "instance": sum(s.instance == instance for s in specs),
+                             "instances": sorted({s.instance for s in specs})}
             return list({**static, **{s.name: s for s in specs if s.instance == instance}}.values())
     stores = {} if registry else {name: make_store(sp) for name, sp in static.items()}
     callers = None
@@ -1153,7 +1159,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
         caps = parse_client_caps(os.environ.get("WS_MAX_CHARS_CLIENT", ""))
     except ValueError as e:
         raise SystemExit(str(e))
-    author = local_author() if stdio else ("", "")
+    author = local_author([sp.repo.removeprefix("file://") for sp in static.values()]) if stdio else ("", "")
     svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "18000")),
                   int(os.environ.get("WS_LARGE_FILES", "2000")), int(os.environ.get("WS_MUST_MAX_CHARS", "1500")),
                   index_path=str(data / "index" / "index.sqlite"),

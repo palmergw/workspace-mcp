@@ -480,6 +480,17 @@ def test_push_error_detail_is_gits_own_line(stderr, cause):
     assert git_cause(stderr) == cause and "\n" not in git_cause(stderr)
 
 
+def test_push_error_detail_prefers_the_servers_reason_and_cuts_at_a_word():
+    from workspace.store import git_cause
+    gh = ("remote: error: GH006: Protected branch update failed for refs/heads/main.\nremote: error: Changes must "
+          "be made through a pull request.\nTo github.com:org/kb.git\n ! [remote rejected] main -> main (protected "
+          "branch hook declined)\nerror: failed to push some refs to 'github.com:org/kb.git'")
+    assert git_cause(gh) == "remote: error: GH006: Protected branch update failed for refs/heads/main."
+    long = "fatal: " + " ".join(["unreachable"] * 40)
+    cut = git_cause(long, limit=60)
+    assert len(cut) <= 60 and cut.endswith("unreachable…") and cut.startswith("fatal: unreachable")
+
+
 def test_push_failures_tell_the_agent_whether_to_retry(env):
     """Only a race is worth retrying; anything else is the operator's to fix, and /healthz says so."""
     svc, ws, bare = env["svc"], env["ws"], env["bare"]
@@ -1537,6 +1548,10 @@ def test_personal_instance_authors_as_git_user(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     check_stdio(bare, capsys, quoted=False)
     assert remote_log(bare, "%an <%ae>|%s")[1].startswith("Pat Doe <pat@example.org>|Edit")
+    from workspace.server import local_author
+    sh("git", "config", "user.name", "Pat at work", cwd=bare); sh("git", "config", "user.email", "pat@work.example", cwd=bare)
+    assert local_author([str(bare)]) == ("Pat at work", "pat@work.example")
+    assert local_author([str(tmp_path / "not-a-folder")]) == ("Pat Doe", "pat@example.org")
 
 
 def test_stdio_command_forms():
@@ -1546,6 +1561,8 @@ def test_stdio_command_forms():
                         windows=True)
     assert win == ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio", "--store",
                    "me=C:\\kb\\me.git"]
+    assert split_command('"C:\\Program Files\\Python313\\python.exe" -m x', windows=True) == [
+        "C:\\Program Files\\Python313\\python.exe", "-m", "x"]                          # backslashes kept
     assert split_command("'/opt/my py/bin/python' -m x", windows=False) == ["/opt/my py/bin/python", "-m", "x"]
     argv = ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio"]
     assert stdio_command("", ["--", *argv]) == argv                 # check --stdio -- CMD ARGS...
@@ -1761,8 +1778,8 @@ def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
     svc4.sync_all()
     ok, problems = svc4.health()
     assert not svc4.stores and not ok and problems == [
-        "no stores served: registry has 2 entries, 0 for instance 'team-a' (WS_INSTANCE is also the registry "
-        "filter: entries need `instance: team-a`)"]
+        "no stores configured for instance 'team-a': the registry has 2 entries, for instance(s) default, hr "
+        "(WS_INSTANCE is also the registry filter: an entry needs `instance: team-a`)"]
     monkeypatch.setenv("WS_INSTANCE", "hr")
     monkeypatch.delenv("WS_GATEWAY_TOKEN_LITELLM")
     (tmp_path / "reg" / "callers").mkdir()                       # the registry's caller files are a way in

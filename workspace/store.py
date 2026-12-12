@@ -262,14 +262,20 @@ PUSH_FAILURES = [
 
 
 def git_cause(stderr: str, limit: int = 200) -> str:
-    """git's own one-line reason: its first 'fatal:' line, else the refused ref ('! [remote rejected] ...'), else
-    the first 'error:' line, else the first line; whitespace collapsed, capped at limit."""
+    """git's own one-line reason: its first 'fatal:' line, else the server's ('remote: error: ...', e.g. a branch
+    rule), else the refused ref ('! [remote rejected] ...'), else the first 'error:' line, else the last line.
+    Whitespace collapsed; past limit, cut at a word and marked with '…'."""
     lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
     pick = (next((l for l in lines if l.startswith("fatal:")), None)
+            or next((l for l in lines if re.match(r"remote: (error|fatal):", l)), None)
             or next((l for l in lines if l.startswith("! [")), None)
             or next((l for l in lines if l.startswith("error:")), None)
-            or (lines[0] if lines else ""))
-    return re.sub(r"\s+", " ", pick)[:limit]
+            or (lines[-1] if lines else ""))
+    pick = re.sub(r"\s+", " ", pick)
+    if len(pick) <= limit:
+        return pick
+    cut = pick[:limit - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
 
 
 def push_failure(stderr: str) -> tuple[str, str]:
