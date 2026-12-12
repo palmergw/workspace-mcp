@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 (2026-12-11)
+
+A third round of feedback, from a large store (about 16,000 pages) on Docker Desktop.
+
 
 - **The first sync no longer blocks the server.** The listener starts at once and the first sync runs behind
   it, every store in parallel. Until a store is synced, `/livez` answers 200, `/healthz` and `/status` answer 503
@@ -20,6 +23,11 @@
   instances the registry does define.
 - **Personal instance author:** a store's local repo config (`user.name`, `user.email`) is read before the
   global one.
+- **One version, in `pyproject.toml`.** `/status`, the server's log, `cli --version` and `workspace.server
+  --version` read it; the Dockerfile no longer repeats it.
+- **Docs: when caller changes take effect.** A table in the operations guide: adding or revoking a caller takes
+  up to one sync interval; a broken caller or registry file keeps the last good set, shows in `/status` at once
+  and fails `/healthz` only after `WS_HEALTH_MAX_AGE` (5 minutes by default).
 
 ## 2.1.1 (2026-12-11)
 

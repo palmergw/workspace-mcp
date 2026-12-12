@@ -6,10 +6,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY docker/gitconfig /etc/gitconfig
+COPY pyproject.toml ./
 COPY workspace ./workspace
 USER 65534:65534
 ENV WS_DATA=/data
-LABEL org.opencontainers.image.title=workspace-mcp org.opencontainers.image.version=2.1.1
+# The version comes from pyproject.toml (CI's metadata step labels released images with it).
+LABEL org.opencontainers.image.title=workspace-mcp
 EXPOSE 8080
 # /livez: the process answers and can still start git (unreaped git helpers once exhausted the PID limit).
 # /healthz is stricter (every store synced recently, no failing push) and is for monitoring, not for Docker: a

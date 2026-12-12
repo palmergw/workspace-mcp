@@ -31,13 +31,18 @@ permissions nor paths inside a repo decide who sees what.
 | Caller file | `callers/<name>.yaml` in the registry, or a folder named by `WS_CALLERS` | `<name>` | no |
 
 **Adding and removing people without a redeploy (direct tokens).** A caller file holds the sha256 of that
-person's token, never the token: `token_sha256: <64 hex>` (optional `note:`). The service rereads the folder on
-every sync (`WS_SYNC_SECONDS`), so a new file lets the caller in after one sync and deleting it shuts them out.
-Make the token and its hash with
+person's token, never the token: `token_sha256: <64 hex>` (optional `note:`). Make the token and its hash with
 `t=$(openssl rand -hex 24); echo "$t"; printf %s "$t" | sha256sum`; give the person the token, commit the hash.
-A file that doesn't parse, or holds anything but `name`, `token_sha256` and `note`, stops the reload: the last
-good set stays in force. `/status` (`auth.callers_error`) says why at once; `/healthz` fails once the last good
-load is older than `WS_HEALTH_MAX_AGE` (5 minutes by default). Audit lines are unchanged.
+Audit lines are unchanged.
+
+When changes take effect:
+
+| Change | Takes effect | Where it shows |
+|---|---|---|
+| Add a caller file (or a registry entry) | At the next sync: up to one `WS_SYNC_SECONDS` (60 s by default) after the commit | The caller's calls succeed; `/status` counts it |
+| Delete a caller file (revoke) | At the next sync, the same: the token keeps working until then. To cut someone off at once, also revoke the token at the gateway, or restart the service | Calls with that token are refused (401) |
+| A caller file or the registry breaks (doesn't parse, or holds anything but `name`, `token_sha256` and `note`) | Never: the reload stops and the last good set stays in force, so nobody gains or loses access | `/status` (`auth.callers_error`, `registry.error`) at once; the log at once; `/healthz` fails only once the last good load is older than `WS_HEALTH_MAX_AGE` (5 minutes by default), so a fix within 5 minutes never alerts |
+| Fix the broken file | At the next sync | `/healthz` passes again |
 
 ### Behind LiteLLM
 

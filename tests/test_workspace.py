@@ -1143,6 +1143,22 @@ def serve(svc):
     return server, f"http://127.0.0.1:{port}"
 
 
+def test_one_version_everywhere(env, capsys):
+    """pyproject.toml holds the version; /status, the CLI, the server and the examples agree with it."""
+    import tomllib
+    from workspace import __version__, cli, server
+    root = Path(__file__).parents[1]
+    v = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    assert __version__ == server.VERSION == env["svc"].status()["version"] == v
+    with pytest.raises(SystemExit):
+        cli.main(["--version"])
+    assert capsys.readouterr().out.strip() == f"workspace-mcp {v}"
+    assert f"workspace-mcp:{v} " in (root / "examples/docker-compose.yml").read_text()
+    heads = re.findall(r"^## (\S+)", (root / "CHANGELOG.md").read_text(), re.M)
+    assert heads[0] in ("Unreleased", v) and v in heads, heads[:3]           # released versions are in the log
+    assert "image.version" not in (root / "Dockerfile").read_text()
+
+
 def test_search_by_filters_alone(env):
     """Look a page up by an ID field without guessing its words."""
     svc, seed = env["svc"], env["seed"]

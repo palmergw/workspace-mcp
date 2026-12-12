@@ -159,7 +159,7 @@ connected to your client under its own name.
 ## Deploying
 
 **Image.** CI publishes `ghcr.io/palmergw/workspace-mcp` on every push to `main` (tags `main` and
-`sha-<commit>`) and on version tags (`2.1.0`, `latest`). Pin a digest in production. You can also build the
+`sha-<commit>`) and on version tags (`2.2.0`, `latest`). Pin a digest in production. You can also build the
 `Dockerfile` yourself: Python 3.13 Alpine, git and the MCP SDK, run as uid 65534.
 
 **Shape.** Run one container per instance, with a volume on `/data` and port 8080 behind your reverse proxy and

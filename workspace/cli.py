@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse, asyncio, json, os, re, sys, time
 from pathlib import Path
 
+from . import __version__
 from .store import WIKILINK, heading_anchors, parse_frontmatter
 
 
@@ -40,7 +41,7 @@ def with_client(fn):
     async def go():
         http = httpx.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=60)
         async with Client(streamable_http_client(url, http_client=http),
-                          client_info=Implementation(name="workspace-cli", version="1")) as c:
+                          client_info=Implementation(name="workspace-cli", version=__version__)) as c:
             return await fn(c)
     return asyncio.run(go())
 
@@ -187,7 +188,7 @@ def cmd_check(a):
         http_checks(url, ok, a.wait)
 
     async def go():
-        async with Client(transport(), client_info=Implementation(name="workspace-check", version="1")) as c:
+        async with Client(transport(), client_info=Implementation(name="workspace-check", version=__version__)) as c:
             async def tool(name, args):
                 r = await c.call_tool(name, args)
                 text = r.content[0].text
@@ -455,6 +456,8 @@ def cmd_garden(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="workspace-cli", description=__doc__.split("\n")[0])
+    from . import __version__
+    ap.add_argument("--version", action="version", version=f"workspace-mcp {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("runs"); p.add_argument("--store", required=True); p.add_argument("--author")
     p.add_argument("--limit", type=int, default=50); p.set_defaults(fn=cmd_runs)

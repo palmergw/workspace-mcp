@@ -54,13 +54,14 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import JSONResponse, PlainTextResponse
 
+from . import __version__
 from .auth import Auth, JwtConfig
 from .registry import GitHubApp, StoreSpec, decode_key, load_callers, load_registry, parse_ws_stores
 from .store import Identity, Index, Store, StoreError, apply_edit, heading_anchors, json_size, read_view
 
 log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
-VERSION = "2.1.1"
+VERSION = __version__
 
 BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
 Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
@@ -1211,6 +1212,7 @@ def single_instance(data: Path):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(prog="workspace.server", description="workspace-mcp: knowledge stores over MCP")
+    ap.add_argument("--version", action="version", version=f"workspace-mcp {VERSION}")
     ap.add_argument("--stdio", action="store_true",
                     help="serve one person over stdin/stdout (launched by their MCP client): no port, no token")
     ap.add_argument("--store", action="append", default=[], metavar="NAME=URL[#BRANCH]",
