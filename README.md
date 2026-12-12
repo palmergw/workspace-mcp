@@ -186,7 +186,8 @@ ruleset, CODEOWNERS and team access. Run it in CI on the registry repo; see
 [`provision/registry-example/`](provision/registry-example).
 
 **After a deploy**, run `python -m workspace.cli check` (add `--write` for the write path) and monitor
-`/healthz`. It fails when a store hasn't synced for 5 minutes, a push is failing, or the registry won't load.
+`/healthz`. It fails when the instance serves no stores, a push is failing, or a store, the registry or the
+caller files haven't loaded for 5 minutes (`WS_HEALTH_MAX_AGE`).
 `/status` (JSON) and `/metrics` (Prometheus) say which.
 
 **Upgrades and rollback.** Deploy the new image. On first start the service updates or rebuilds its search index

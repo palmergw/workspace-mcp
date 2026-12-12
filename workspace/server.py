@@ -384,8 +384,18 @@ class Service:
                 self.on_instructions(text)
 
     # ---- health --------------------------------------------------------------------------------
+    def empty_reason(self) -> str:
+        """Why an instance serves no stores, when the registry says."""
+        info = getattr(self.registry, "info", None) or {}
+        if info.get("total"):
+            return (f"registry has {info['total']} entries, 0 for instance {self.instance!r} (WS_INSTANCE is also "
+                    f"the registry filter: entries need `instance: {self.instance}`)")
+        return "no stores configured: set WS_REGISTRY or WS_STORES"
+
     def health(self) -> tuple[bool, list[str]]:
         now, problems = time.time(), []
+        if not self.stores and (not self.registry or self.registry_health.get("ok")):
+            problems.append(f"no stores served: {self.empty_reason()}")
         for s in self.stores.values():
             ok = s.health.get("sync_ok", 0)
             if now - ok > self.health_max_age:
@@ -962,6 +972,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                 return mine(load_registry(Path(src)))
 
         def mine(specs: list[StoreSpec]) -> list[StoreSpec]:
+            registry.info = {"total": len(specs), "instance": sum(s.instance == instance for s in specs)}
             return list({**static, **{s.name: s for s in specs if s.instance == instance}}.values())
     stores = {} if registry else {name: make_store(sp) for name, sp in static.items()}
     callers = None
@@ -1064,6 +1075,8 @@ def main(argv=None):
     t0 = time.monotonic()
     svc.sync_all()
     log.info("first sync took %.1fs", time.monotonic() - t0)
+    if not svc.stores:
+        log.warning("serving no stores: %s", svc.empty_reason())
     period = int(os.environ.get("WS_SYNC_SECONDS", "60"))
     gc_every = float(os.environ.get("WS_GC_HOURS", "24")) * 3600
 

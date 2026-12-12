@@ -1562,6 +1562,14 @@ def test_from_env_registry_instance_and_auth(env, tmp_path, monkeypatch):
     svc2, _ = from_env()
     svc2.reload_registry()
     assert list(svc2.stores) == ["hr-notes"]
+    monkeypatch.setenv("WS_INSTANCE", "team-a")                # no entry names it: an empty instance is unhealthy
+    svc4, _ = from_env()
+    svc4.sync_all()
+    ok, problems = svc4.health()
+    assert not svc4.stores and not ok and problems == [
+        "no stores served: registry has 2 entries, 0 for instance 'team-a' (WS_INSTANCE is also the registry "
+        "filter: entries need `instance: team-a`)"]
+    monkeypatch.setenv("WS_INSTANCE", "hr")
     monkeypatch.delenv("WS_GATEWAY_TOKEN_LITELLM")
     (tmp_path / "reg" / "callers").mkdir()                       # the registry's caller files are a way in
     (tmp_path / "reg" / "callers" / "pat.yaml").write_text("token_sha256: " + "a" * 64 + "\n")

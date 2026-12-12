@@ -36,7 +36,8 @@ every sync (`WS_SYNC_SECONDS`), so a new file lets the caller in after one sync 
 Make the token and its hash with
 `t=$(openssl rand -hex 24); echo "$t"; printf %s "$t" | sha256sum`; give the person the token, commit the hash.
 A file that doesn't parse, or holds anything but `name`, `token_sha256` and `note`, stops the reload: the last
-good set stays in force, and `/status` (`auth.callers_error`) and `/healthz` say why. Audit lines are unchanged.
+good set stays in force. `/status` (`auth.callers_error`) says why at once; `/healthz` fails once the last good
+load is older than `WS_HEALTH_MAX_AGE` (5 minutes by default). Audit lines are unchanged.
 
 ### Behind LiteLLM
 
@@ -76,7 +77,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_DATA` | `/data` | Clones, search index (`index/index.sqlite`), git HOME, known_hosts, instance lock |
 | `WS_REGISTRY` | none | Store registry: a git URL (`url#branch`) or a path; reread every sync |
 | `WS_STORES` | none | `name=url[#branch];…` for deployments without a registry |
-| `WS_INSTANCE` | `default` (`personal` with `--stdio`) | The instance's name, shown to agents in the instructions and `stores` so a client connected to several servers can tell them apart. Serves only registry entries with this `instance` |
+| `WS_INSTANCE` | `default` (`personal` with `--stdio`) | Two jobs: the instance's name, shown to agents in the instructions and `stores` so a client connected to several servers can tell them apart; and the registry filter, so it serves only registry entries whose `instance` equals it (an entry without one is `default`). Renaming an instance therefore means changing its registry entries too. An instance that ends up with no stores fails `/healthz` and logs why |
 | `WS_GITHUB_APP_ID`, `WS_GITHUB_APP_KEY_B64`, `WS_GITHUB_API_URL` | none | git over https with App installation tokens (GHES: `https://host/api/v3`). The App needs Contents and Pull requests: read and write |
 | `WS_GIT_SSH_KEY_B64[_<STORE>]` | none | git over ssh with a deploy key |
 | `WS_ALLOWED_HOSTS` | localhost | Host headers accepted (DNS-rebinding protection): set it to the public host name |
@@ -165,8 +166,11 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
 
 - **Endpoints:**
   - `/livez`: the process can start git. Use it for Docker's health check.
-  - `/healthz`: every store had a good sync within `WS_HEALTH_MAX_AGE`, no store's last push failed, and the
-    registry loaded. Use it for monitoring.
+  - `/healthz`: the instance serves at least one store, every store had a good sync within `WS_HEALTH_MAX_AGE`,
+    no store's last push failed, and the registry and caller files loaded within `WS_HEALTH_MAX_AGE`. A push
+    failure or an empty instance shows at once; a registry or caller file that stops loading shows only once
+    the last good load is older than `WS_HEALTH_MAX_AGE` (5 minutes by default), and until then the last good
+    set stays in force. `/status` shows a load error at once. Use `/healthz` for monitoring.
   - `/status`: JSON per store. `push_reason` says why the last push failed, while it is failing: `ownership`
     (git's safe.directory check; see the quick start's note on bind mounts), `permission` (credentials, write
     access or a branch rule), `network`, or `other`. A race with another writer is not a failure: the agent is
