@@ -10,6 +10,8 @@
 - **An empty instance is unhealthy.** `/healthz` fails when the instance serves no stores, and the log says why
   (e.g. the registry has 2 entries, 0 for instance `team-a`). The docs say `WS_INSTANCE` is both the name and the
   registry filter, and that a bad registry or caller file reaches `/healthz` only after `WS_HEALTH_MAX_AGE`.
+- **Personal instances author as the person:** without `WS_USER`, commits carry git's `user.name` and `user.email`
+  (was `<login>@workspace.invalid`). `WS_USER_EMAIL` goes with `WS_USER`.
 - **Rules reach every client.** The full stores' rules also come back in `store_rules` with a caller and
   client's first call of any tool, since some clients (Copilot CLI) drop server instructions. A summary store's rules
   come with the first call of any tool that names it. `WS_RULES_DELIVERY=instructions|first-call|both` (default

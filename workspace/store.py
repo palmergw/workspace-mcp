@@ -43,10 +43,11 @@ class Identity:
     session: str = ""              # MCP session id (2025-era clients only)
     run: str = ""                  # run ID: a gateway's X-Agent-Run header, else issued from the write's `run`
     via: str = ""                  # the gateway that asserted name and client ('' for a direct token)
+    address: str = ""              # the author's email when known (a personal instance: git's user.email)
 
     @property
     def email(self) -> str:
-        return self.name if "@" in self.name else f"{self.name}@workspace.invalid"
+        return self.address or (self.name if "@" in self.name else f"{self.name}@workspace.invalid")
 
 
 def blob_hash(data: bytes) -> str:

@@ -143,7 +143,8 @@ claude mcp add my-notes -- uv run -q --directory ~/workspace-mcp --no-project --
 ```
 
 Other clients take the same command and arguments in their MCP config (Copilot CLI: a `"type": "local"` server
-in `~/.copilot/mcp-config.json`). Writes are attributed to `WS_USER`, or your login name. Clones and the index go
+in `~/.copilot/mcp-config.json`). Writes are authored as you: your git `user.name` and `user.email`, or `WS_USER` (and
+`WS_USER_EMAIL`) if set. Clones and the index go
 in `WS_DATA` (default `~/.local/share/workspace-mcp`, `%LOCALAPPDATA%\workspace-mcp` on Windows); give each
 instance its own. To check one: `python -m workspace.cli check --write --stdio "<the command above>"`.
 

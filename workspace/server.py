@@ -10,6 +10,7 @@ Config (environment):
   WS_STORES            name=git-url[#branch];...  stores without a registry (merged with it; the registry wins)
   WS_INSTANCE          this instance's name: agents see it, and it serves only registry entries with this
                        `instance` (default 'default'; 'personal' under --stdio)
+  WS_USER, WS_USER_EMAIL  --stdio: who writes are attributed to (default: git's user.name and user.email)
   WS_TOKEN_<NAME>      direct client token; <name> lower-cased, '_' -> '-', is the identity
   WS_CALLERS           folder of caller files (<name>.yaml: token_sha256), reread every sync; default: the
                        registry's callers/ folder. Adds and revokes direct callers without a redeploy
@@ -220,12 +221,14 @@ class Service:
                  make_store: Callable[[StoreSpec], Store] | None = None,
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
                  client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None,
-                 instance: str = "default", callers: Callable[[], dict[str, str]] | None = None):
+                 instance: str = "default", callers: Callable[[], dict[str, str]] | None = None,
+                 local_email: str = ""):
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
         self.client_caps = client_caps or []
         self.local_user = local_user       # stdio: one person on their own machine, no tokens
+        self.local_email = local_email
         self.instance = instance
         self.callers, self.callers_health = callers, {}
         self.instructions_max, self.health_max_age = instructions_max, health_max_age
@@ -254,7 +257,7 @@ class Service:
         if self.local_user:
             info = getattr(getattr(ctx.session, "client_params", None), "client_info", None)
             client = re.sub(r"[^\w.@+\-: /()]", "_", getattr(info, "name", None) or "unknown")[:100] or "unknown"
-            return Identity(name=self.local_user, client=client)
+            return Identity(name=self.local_user, client=client, address=self.local_email)
         headers = {k.lower(): v for k, v in (ctx.headers or {}).items()}
         try:
             caller = self.auth.authenticate(headers)
@@ -917,6 +920,23 @@ def default_data(stdio: bool) -> Path:
     return Path(base) / "workspace-mcp"
 
 
+def local_author() -> tuple[str, str]:
+    """A personal instance's author: WS_USER (and WS_USER_EMAIL), else git's user.name and user.email (system and
+    global config, as for the person's own commits), else the login name."""
+    if os.environ.get("WS_USER"):
+        return os.environ["WS_USER"], os.environ.get("WS_USER_EMAIL", "")
+    import tempfile
+
+    def get(key):
+        try:
+            return subprocess.run(["git", "config", "--get", key], capture_output=True, text=True, timeout=10,
+                                  cwd=tempfile.gettempdir()).stdout.strip()
+        except Exception:
+            return ""
+    name = get("user.name")
+    return (name, get("user.email")) if name else (getpass.getuser(), "")
+
+
 def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
     """stdio: a personal instance, launched by its one user's MCP client. It uses that user's own git credentials
     (HOME is left alone), needs no tokens, and attributes every write to WS_USER (default: the login name)."""
@@ -1007,6 +1027,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
         caps = parse_client_caps(os.environ.get("WS_MAX_CHARS_CLIENT", ""))
     except ValueError as e:
         raise SystemExit(str(e))
+    author = local_author() if stdio else ("", "")
     svc = Service(stores, auth, int(os.environ.get("WS_MAX_CHARS", "18000")),
                   int(os.environ.get("WS_LARGE_FILES", "2000")), int(os.environ.get("WS_MUST_MAX_CHARS", "1500")),
                   index_path=str(data / "index" / "index.sqlite"),
@@ -1014,7 +1035,7 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                   health_max_age=float(os.environ.get("WS_HEALTH_MAX_AGE", max(300, 5 * period))),
                   make_store=make_store, registry=registry,
                   rules_delivery=delivery, client_caps=caps,
-                  local_user=(os.environ.get("WS_USER") or getpass.getuser()) if stdio else None,
+                  local_user=author[0] if stdio else None, local_email=author[1] if stdio else "",
                   instance=instance, callers=callers)
     return svc, hosts
 

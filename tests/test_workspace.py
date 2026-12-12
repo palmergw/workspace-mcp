@@ -1388,29 +1388,52 @@ def test_cli_check_passes_against_a_healthy_service(env, monkeypatch, capsys):
     server.should_exit = True
 
 
-def test_personal_instance_over_stdio(tmp_path, monkeypatch, capsys):
-    """One person's own instance: launched by their MCP client over stdio, with no port, no token and no App.
-    Writes are theirs (WS_USER, else the login name)."""
-    import sys
-    from workspace import cli
+def personal_store(tmp_path, monkeypatch):
+    """A bare repo from the store template, and the environment of a person's own machine (no tokens)."""
+    import shutil
     bare = tmp_path / "me.git"
     sh("git", "init", "-q", "--bare", "--initial-branch=main", str(bare))
     seed = tmp_path / "seed"
     sh("git", "clone", "-q", str(bare), str(seed))
-    import shutil
     shutil.copytree(Path(__file__).parents[1] / "provision" / "store-template", seed, dirs_exist_ok=True)
     commit_all(seed, "New store"); sh("git", "push", "-q", "origin", "HEAD:main", cwd=seed)
     monkeypatch.setenv("WS_DATA", str(tmp_path / "data"))
-    monkeypatch.setenv("WS_USER", "pat")
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1]))
-    for k in [k for k in os.environ if k.startswith(("WS_TOKEN", "WS_GATEWAY", "WS_JWT", "WS_STORES"))]:
+    for k in [k for k in os.environ if k.startswith(("WS_TOKEN", "WS_GATEWAY", "WS_JWT", "WS_STORES", "WS_USER"))]:
         monkeypatch.delenv(k)
+    return bare
+
+
+def check_stdio(bare, capsys, quoted=True):
+    import sys
+    from workspace import cli
+    py = f'"{sys.executable}"' if quoted else sys.executable
     with pytest.raises(SystemExit) as done:
-        cli.main(["check", "--write", "--stdio", f'"{sys.executable}" -m workspace.server --stdio --store me={bare}'])
+        cli.main(["check", "--write", "--stdio", f"{py} -m workspace.server --stdio --store me={bare}"])
     out = capsys.readouterr().out
-    assert done.value.code == 0, out
-    assert "all checks passed" in out and "/livez" not in out
-    assert remote_log(bare)[1].startswith("pat|workspace-check|Edit")
+    assert done.value.code == 0 and "all checks passed" in out and "/livez" not in out, out
+
+
+def test_personal_instance_over_stdio(tmp_path, monkeypatch, capsys):
+    """One person's own instance: launched by their MCP client over stdio, with no port, no token and no App.
+    Writes are theirs (WS_USER here)."""
+    bare = personal_store(tmp_path, monkeypatch)
+    monkeypatch.setenv("WS_USER", "pat")
+    check_stdio(bare, capsys)
+    assert remote_log(bare, "%an <%ae>|%(trailers:key=Client,valueonly,separator=%x2c)|%s")[1].startswith(
+        "pat <pat@workspace.invalid>|workspace-check|Edit")
+
+
+def test_personal_instance_authors_as_git_user(tmp_path, monkeypatch, capsys):
+    """Without WS_USER, commits carry the person's own git name and email, as their own commits do."""
+    bare = personal_store(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = Pat Doe\n\temail = pat@example.org\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    check_stdio(bare, capsys, quoted=False)
+    assert remote_log(bare, "%an <%ae>|%s")[1].startswith("Pat Doe <pat@example.org>|Edit")
 
 
 def test_stdio_command_forms():
