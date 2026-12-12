@@ -2,7 +2,8 @@
 # Runs the README's quick start as written, in a temporary folder, on a free port, and passes if `check --write`
 # does. Usage: tests/quickstart.sh [desktop]
 #   desktop: the container user doesn't own the bind mounts, as on Docker Desktop (git's safe.directory check).
-# Needs docker, git, openssl and uv. Builds the image as workspace-mcp:quickstart.
+# Needs docker, git, openssl and uv. Builds the image as workspace-mcp:quickstart, or with IMAGE=<ref> pulls that
+# published image instead (CI checks what it pushed). CHECK_PY=<python> runs the check without uv.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BASE=$(mktemp -d); PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
@@ -19,8 +20,13 @@ awk '/^## Quick start/{f=1} /^## Deploying/{f=0} f' README.md | awk '/^   ```sh/
   | sed -e 's/^   //' -e "s#/tmp/kb#$BASE#g" -e "s#127.0.0.1:8080#127.0.0.1:$PORT#g" -e "s#--name kb#--name $NAME#" \
         -e 's#docker build -t workspace-mcp \.#docker build -q -t workspace-mcp:quickstart .#' \
         -e 's#^  workspace-mcp$#  workspace-mcp:quickstart#' -e '/^claude mcp add/d' \
-        -e 's#^WS_URL=\(.*\) python -m#sleep 5; WS_URL=\1 uv run -q --no-project --with-requirements requirements.txt python -m#' \
+        -e "s#^WS_URL=\\(.*\\) python -m#sleep 5; WS_URL=\\1 ${CHECK_PY:-uv run -q --no-project --with-requirements requirements.txt python} -m#" \
   > "$BASE/quickstart.sh"
+if [ -n "${IMAGE:-}" ]; then
+  sed -i "s#^docker build -q -t workspace-mcp:quickstart \.#docker pull -q $IMAGE\ndocker tag $IMAGE workspace-mcp:quickstart#" \
+    "$BASE/quickstart.sh"
+  grep -q "^docker pull" "$BASE/quickstart.sh"
+fi
 if [ "${1:-}" = desktop ]; then
   sed -i -e 's#--user "$(id -u):$(id -g)"#--user 4242:4242#' -e "s#^mkdir -p \(.*\)#mkdir -p \1 \&\& chmod -R a+rwX $BASE#" \
     "$BASE/quickstart.sh"
