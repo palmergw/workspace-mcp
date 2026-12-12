@@ -15,3 +15,11 @@ dependencies = { file = ["requirements.txt"] }
 
 [tool.setuptools.packages.find]
 include = ["workspace*"]
+
+[tool.pytest.ini_options]
+# Plain `pytest` from the repo root works: the package is importable without installing it.
+testpaths = ["tests"]
+pythonpath = ["."]
+# A test that hangs fails (with every thread's stack) instead of stalling the run. On Windows, pytest-timeout
+# has to end the whole run when it fires; on Linux and macOS the run carries on.
+timeout = 300

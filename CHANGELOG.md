@@ -11,6 +11,10 @@
 - **A read-only store says why.** `check --write`, `create`/`edit`/`delete` and `stores` (`read_only`) give the
   reason and the fix: no `store.yaml` (copy `provision/store-template/` or add `kind: workspace`), `kind: mirror`,
   another kind, or archived.
+- **The whole suite runs on Windows.** Plain `pytest -q` works from the repo root. Tests that need POSIX features
+  skip on Windows with the reason; fixture pages are written with LF and git ignores the system config in tests,
+  so the suite means the same on every OS; git can't prompt; a test that hangs fails after 300 s
+  (pytest-timeout). CI runs the full suite on Windows instead of a subset.
 
 ## 2.2.0 (2026-12-11)
 

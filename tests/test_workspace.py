@@ -1,7 +1,9 @@
-"""Tests: a bare repo stands in for GitHub; a second clone plays another writer. Run from app/:
-  uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests
-WS_SLOW=1 adds the 30,000-file index test."""
-import asyncio, dataclasses, json, logging, os, re, socket, subprocess, threading, time
+"""Tests: a bare repo stands in for GitHub; a second clone plays another writer. From the repo root:
+  uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q
+(or plain `pytest -q` with requirements-dev.txt installed). WS_SLOW=1 adds the 30,000-file index test. On Windows
+the tests that need POSIX features are skipped, each with its reason; see conftest.py for what keeps the rest the
+same on every OS."""
+import asyncio, dataclasses, json, logging, os, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 import httpx2 as httpx
@@ -11,6 +13,9 @@ import uvicorn
 from workspace.auth import Auth
 from workspace.server import BASE_INSTRUCTIONS, Service, asgi, build_mcp
 from workspace.store import Identity, Index, Store, StoreError, blob_hash, find_secrets, read_view, sections
+
+WINDOWS = sys.platform == "win32"
+needs_symlinks = pytest.mark.skipif(WINDOWS, reason="creating symlinks needs Developer Mode or admin on Windows")
 
 AGENT = Identity("agent-test", client="pytest", session="s1")
 OWNER = Identity("owner", client="pytest", session="s2")
@@ -44,7 +49,7 @@ WS_YAML = "name: ws\nkind: workspace\nprotected: [handbook/]\n"
 
 
 def sh(*a, cwd=None):
-    subprocess.run(a, cwd=cwd, check=True, capture_output=True)
+    subprocess.run(a, cwd=cwd, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
 
 
 def commit_all(repo, msg="m"):
@@ -366,6 +371,7 @@ def test_every_caller_sees_every_store(env):
         svc.t_read(AGENT, "nope", "a.md")
 
 
+@needs_symlinks
 def test_symlinks_are_never_followed_or_indexed(env, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("TOKEN=hunter2-zebrafish\n")
@@ -1137,8 +1143,11 @@ def serve(svc):
     port = free_port()
     server = uvicorn.Server(uvicorn.Config(asgi(svc, build_mcp(svc, [f"127.0.0.1:{port}"])), host="127.0.0.1",
                                            port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 30
+    while not server.started:                    # bounded: a server that fails to start must fail the test
+        assert t.is_alive() and time.monotonic() < deadline, f"test server on port {port} didn't start"
         time.sleep(0.05)
     return server, f"http://127.0.0.1:{port}"
 

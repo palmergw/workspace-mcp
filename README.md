@@ -218,12 +218,14 @@ Full configuration, `store.yaml` and registry formats, the LiteLLM setup, monito
 ## Developing
 
 ```sh
-uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests   # ~15 s
-WS_SLOW=1 ...                                                                              # + 30,000-file index test
+uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q   # ~30 s; or plain `pytest -q`
+WS_SLOW=1 ...                                                                        # + 30,000-file index test
 tests/quickstart.sh [desktop]          # the quick start as written, in Docker (desktop: mounts owned by another uid)
 ```
 
-Without Python and git locally (on Windows, say), run the tests in a container:
+The suite runs on Windows too (CI runs it on every push); tests that need POSIX features, such as creating
+symlinks, are skipped there with the reason (`pytest -rs` lists them). A test that hangs fails after 5 minutes.
+Without Python and git locally, run the tests in a container:
 
 ```sh
 docker run --rm -v "${PWD}:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1 python:3.13-alpine sh -c "apk add -q git && pip install -q --root-user-action=ignore -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider tests"

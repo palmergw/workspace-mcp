@@ -1,4 +1,5 @@
 # Tests: the runtime pins (requirements.txt) plus pytest.
-#   uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q tests
+#   uv run --no-project --with-requirements requirements-dev.txt python -m pytest -q
 -r requirements.txt
 pytest==9.2.0
+pytest-timeout==2.4.0

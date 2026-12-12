@@ -29,9 +29,10 @@ jobs:
           /tmp/venv/bin/python -m pytest -q tests
 
   windows:
-    # The personal (stdio) instance on native Windows: quoted interpreter paths, the msvcrt lock, '/' paths.
+    # The whole suite on native Windows (a few POSIX-only tests skip, with their reason): the personal (stdio)
+    # instance, quoted interpreter paths, the msvcrt lock, CRLF pages, '/' paths.
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
@@ -42,7 +43,7 @@ jobs:
           python -m venv venv
           venv/Scripts/python -m pip install -q -r requirements-dev.txt
           git config --global user.name ci && git config --global user.email ci@invalid
-          venv/Scripts/python -m pytest -q tests -k "stdio or personal or portable or command or line_endings"
+          venv/Scripts/python -m pytest -q -rs
 
   image:
     needs: test
