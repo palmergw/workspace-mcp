@@ -1448,6 +1448,31 @@ def test_stdio_command_forms():
     assert stdio_command("", ["--", *argv]) == argv                 # check --stdio -- CMD ARGS...
 
 
+def test_revisions_hold_where_git_converts_line_endings(env, tmp_path, monkeypatch):
+    """Git for Windows converts LF to CRLF on checkout (core.autocrlf=true); the service's clones must not, or a
+    page's bytes on disk stop matching its blob and every edit looks stale."""
+    home = tmp_path / "crlf-home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[core]\n\tautocrlf = true\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    ws = Store("ws2", tmp_path / "svc2" / "ws", str(env["bare"]))
+    ws.ensure_clone()
+    assert b"\r\n" not in (ws.path / "notes/mqtt.md").read_bytes()
+    assert ws.read_raw("notes/mqtt.md")[1] == ws.git("rev-parse", "HEAD:notes/mqtt.md").strip()
+    svc = Service({"ws": ws}, {"a": "b"})
+    svc.sync_all()
+    c = svc.t_create(SOMEONE, "ws", "notes/new.md", "# New\n\nline\n")
+    assert c["revision"] == ws.read_raw("notes/new.md")[1] == ws.git("rev-parse", "HEAD:notes/new.md").strip()
+    svc.t_edit(SOMEONE, "ws", "notes/new.md", "line", "LINE", c["revision"])     # a different run would be refused
+    # an existing clone checked out with CRLF is rewritten when configured
+    old = tmp_path / "old-clone"
+    sh("git", "-c", "core.autocrlf=true", "clone", "-q", str(env["bare"]), str(old))
+    assert b"\r\n" in (old / "notes/mqtt.md").read_bytes()
+    Store("old", old, str(env["bare"])).configure()
+    assert b"\r\n" not in (old / "notes/mqtt.md").read_bytes()
+
+
 def test_lock_is_portable(tmp_path, monkeypatch):
     """No fcntl (native Windows): the lock falls back to msvcrt."""
     import builtins, types

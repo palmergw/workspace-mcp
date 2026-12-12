@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Windows line endings:** the service's clones no longer convert line endings (`core.autocrlf=false`,
+  existing clones rewritten), and it writes pages byte for byte. On Windows a page it wrote was saved with CRLF,
+  so its revision stopped matching and the next edit was refused as stale.
+
 ## 2.1.0 (2026-12-11)
 
 From evaluating it as a replacement for a hosted agent wiki: every client gets the rules and readable results, people get

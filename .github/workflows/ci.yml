@@ -42,7 +42,7 @@ jobs:
           python -m venv venv
           venv/Scripts/python -m pip install -q -r requirements-dev.txt
           git config --global user.name ci && git config --global user.email ci@invalid
-          venv/Scripts/python -m pytest -q tests -k "stdio or personal or portable or command"
+          venv/Scripts/python -m pytest -q tests -k "stdio or personal or portable or command or line_endings"
 
   image:
     needs: test

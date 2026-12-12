@@ -334,19 +334,28 @@ class Store:
                 raise StoreError(f"store {self.name}: no clone at {self.path} and no remote")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # core.symlinks=false: a symlink in the repo is checked out as a small text file, never followed.
-            r = subprocess.run(["git", "clone", "-q", "-c", "core.symlinks=false", "--branch", self.branch,
+            # core.autocrlf=false: files are checked out byte for byte, so a revision (the blob hash) matches.
+            r = subprocess.run(["git", "clone", "-q", "-c", "core.symlinks=false", "-c", "core.autocrlf=false",
+                                "--branch", self.branch,
                                 self.remote, str(self.path)], capture_output=True, text=True, env=self._env())
             if r.returncode:
                 raise StoreError(f"clone of {self.name} failed: {r.stderr.strip()[-400:]}")
         self.configure()
 
     def configure(self):
-        """Clone settings the service relies on, applied to old clones too: no symlinks, and no automatic
-        maintenance (its background processes outlive the git call; the service runs gc on a schedule)."""
-        want = {"core.symlinks": "false", "gc.auto": "0", "maintenance.auto": "false", "gc.autoDetach": "false"}
+        """Clone settings the service relies on, applied to old clones too: no symlinks; no line-ending
+        conversion (a page's revision is its blob hash, so the file on disk must be the blob, on Windows too); and
+        no automatic maintenance (its background processes outlive the git call; the service runs gc on a
+        schedule)."""
+        want = {"core.symlinks": "false", "core.autocrlf": "false", "core.eol": "lf", "gc.auto": "0",
+                "maintenance.auto": "false", "gc.autoDetach": "false"}
+        recheckout = False
         for k, v in want.items():
             if self.git("config", "--get", k, check=False).strip() != v:
                 self.git("config", k, v)
+                recheckout |= k in ("core.autocrlf", "core.eol")
+        if recheckout and self.git("rev-parse", "-q", "--verify", "HEAD", check=False).strip():
+            self.git("checkout-index", "-f", "-a")        # rewrite files a converting checkout left as CRLF
 
     def gc(self):
         with self.lock:
@@ -553,7 +562,7 @@ class Store:
             self.git("rm", "-q", "--", rel)
         else:
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(text)
+            f.write_bytes(text.encode())                 # as is: text mode would write CRLF on Windows
             self.git("add", "--", rel)
         if not self.git("status", "--porcelain", "--", rel).strip():
             raise StoreError("no change: the new content equals the current content")
@@ -759,7 +768,7 @@ class Store:
             try:
                 for rel, content in created:
                     (self.path / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (self.path / rel).write_text(content)
+                    (self.path / rel).write_bytes(content.encode())
                 self.git("add", "--", *[rel for rel, _ in created])
                 note = self.review_note(review)
                 commit = self._commit(who, f"Create {len(created)} pages",
