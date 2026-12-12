@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.5.0 (2026-12-12)
 
 - **Edits to other parts of a page merge instead of being refused.** A page's revision is the hash of the whole
   page, so any change refused every edit to its other sections: 8 agents editing their own sections of one page
