@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.1 (2026-12-11)
 
 - **CRLF pages keep their frontmatter.** A page saved with Windows line endings (or a UTF-8 BOM) lost its
   title, filters, tags and aliases: the frontmatter pattern took only LF. It now takes either, in the store, the
