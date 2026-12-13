@@ -1018,6 +1018,10 @@ def test_size_budget_warning(env):
     r = svc.t_create(AGENT, "ws", "notes/big.md", "# Big\n\n" + "words and more words\n" * 80)
     assert "over the store's 1 KB budget: move history or logs to notes/big-log.md" in r["warning"]
     assert "warning" not in svc.t_create(AGENT, "ws", "notes/small.md", "# Small\n")
+    r = svc.t_create(AGENT, "ws", "notes/big-log.md", "# Big log\n\n" + "- 2026-12-12 an entry\n" * 80)
+    month = time.strftime("%Y-%m")                       # a log is never told to move its logs to a -log-log page
+    assert f"move its oldest entries to notes/big-log-to-{month}.md (frontmatter type: log" in r["warning"]
+    assert "log-log" not in r["warning"]
 
 
 # ---- undo ----------------------------------------------------------------------------------------------------

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **The size warning on a log page no longer says to move its logs to a `-log-log.md` page.** A log over the
+  store's page budget is told to move its oldest entries to a dated archive page (`<page>-to-YYYY-MM.md`,
+  frontmatter `type: log`, `status: archived`) and link it from the log's intro; other pages keep the
+  `<page>-log.md` advice.
+
 ## 2.8.2 (2026-12-13)
 
 - **"Changed in place" is judged by identity, not resemblance.** Replacing another author's fresh table row

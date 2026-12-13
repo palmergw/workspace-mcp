@@ -786,8 +786,13 @@ class Store:
         if text is not None:
             size, budget = len(text.encode()), self.budget_bytes()
             if size > budget:
-                out["warning"] = (f"page is {size // 1024} KB, over the store's {budget // 1024} KB budget: move "
-                                  f"history or logs to {rel[:-3]}-log.md, or split the page")
+                over = f"page is {size // 1024} KB, over the store's {budget // 1024} KB budget: "
+                if self.is_log(rel, text):                       # a log's own history has nowhere further to go
+                    archive = f"{rel[:-3]}-to-{time.strftime('%Y-%m')}.md"
+                    out["warning"] = over + (f"move its oldest entries to {archive} (frontmatter type: log, "
+                                             f"status: archived) and link that page from this one's intro")
+                else:
+                    out["warning"] = over + f"move history or logs to {rel[:-3]}-log.md, or split the page"
         return out
 
     def secret_patterns(self, m: dict | None = None) -> list[tuple[str, re.Pattern]]:
