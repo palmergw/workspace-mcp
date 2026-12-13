@@ -373,7 +373,7 @@ def test_unappend_removes_exactly_the_appended_lines_wherever_they_now_sit(env):
     assert ws.read_raw("notes/para.md")[0] == "# P\n\nText.\n\nMine, edited.\n"
     svc.t_create(OWNER, "ws", "notes/para2.md", "# P\n\nText.\n")                     # paragraph, then removed
     q = svc.t_edit(AGENT, "ws", "notes/para2.md", append="\nMine.")
-    svc.t_edit(OWNER, "ws", "notes/para2.md", "\nMine.\n", "", q["revision"])
+    svc.t_edit(OWNER, "ws", "notes/para2.md", "\nMine.\n", "", q["revision"], remove_others=True)
     assert svc.t_edit(AGENT, "ws", "notes/para2.md", unappend=q["append_id"])["unchanged"].startswith(
         "already removed by owner")
 
@@ -414,8 +414,47 @@ def test_similar_lines_hint():
         ["- after cert renewal restart traefik"]
     assert similar_lines(["- unique row about printers"], ["- the backup job ran", "- 2026-12-13 done"]) == []
     assert similar_lines(["- Same"], ["- same", "- other"]) == ["- same"]
+    assert similar_lines(["- 2026-12-12 A4 filed ITEM-2"], ["- 2026-12-12 A3 filed ITEM-2"]) == []     # two events
+    assert similar_lines(["| ABC0012345 | filed by 2 |"], ["| ABC0012345 | filed by 1 |"]) == \
+        ["| ABC0012345 | filed by 1 |"]
     assert similar_lines(["| ABC0000007 | open | platform team | 2026-12-13 |"],          # other item, same words
                          ["| ABC0000009 | open | platform team | 2026-12-13 |"]) == []
+
+
+def test_log_lines_are_never_offered_as_duplicates(env):
+    """Round 13: log lines naming the same item are separate events; `similar` sent agents to unappend them."""
+    svc, ws = env["svc"], env["ws"]
+    for path, page, line in (
+            ("notes/events.md", "---\ntype: log\n---\n# Events\n\n- start\n", "- {a} filed ITEM-2"),
+            ("notes/board-log.md", "# Board log\n\n- start\n", "- {a} filed ITEM-2"),
+            ("notes/mixed.md", "# Mixed\n\n## Log\n\n- start\n", "- 2026-12-12 {a} filed ITEM-2")):
+        svc.t_create(OWNER, "ws", path, page)
+        r0 = rev(ws, path)
+        svc.t_edit(Identity("agent-3", "pytest"), "ws", path, append=line.format(a="A3"), revision=r0)
+        r = svc.t_edit(Identity("agent-4", "pytest"), "ws", path, append=line.format(a="A3"), revision=r0)
+        assert r["added_since"] and "similar" not in r and "remove_mine_if_duplicate" not in r, (path, r)
+        assert r["check"].startswith("this is a log: each line is its own entry") and "Never remove yours" in r["check"]
+
+
+def test_deleting_lines_others_just_appended_is_refused(env, monkeypatch):
+    """Round 13: an agent that never appended a row tried to delete others' duplicate rows with old/new."""
+    svc, ws = env["svc"], env["ws"]
+    a2 = Identity("agent-2", "pytest")
+    svc.t_create(OWNER, "ws", "notes/rows.md", "# Rows\n\n- old\n")
+    svc.t_edit(a2, "ws", "notes/rows.md", append="- theirs")
+    mine = svc.t_edit(AGENT, "ws", "notes/rows.md", append="- mine")
+    with pytest.raises(StoreError, match=r"deletes lines other agents just appended: '- theirs' \(by agent-2, \d+ s "
+                                         r"ago\)\. If one is a duplicate, its author removes it"):
+        svc.t_edit(AGENT, "ws", "notes/rows.md", "- theirs\n", "", mine["revision"])
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "- theirs", "- theirs (checked)", mine["revision"])   # changing: fine
+    r = svc.t_edit(AGENT, "ws", "notes/rows.md", "- mine\n", "", rev(ws, "notes/rows.md"))       # own: fine
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "- old\n", "", r["revision"])                      # not appended
+    svc.t_edit(a2, "ws", "notes/rows.md", append="- again")
+    svc.t_edit(OWNER, "ws", "notes/rows.md", "- again\n", "", rev(ws, "notes/rows.md"), remove_others=True)
+    svc.t_edit(a2, "ws", "notes/rows.md", append="- later")
+    monkeypatch.setattr(type(ws), "FRESH_APPEND_SECONDS", 0)                                  # older than the window
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "- later\n", "", rev(ws, "notes/rows.md"))
+    assert ws.read_raw("notes/rows.md")[0] == "# Rows\n\n- theirs (checked)\n"
 
 
 def test_a_write_without_a_path_is_refused_clearly(env):
@@ -2287,16 +2326,9 @@ def test_a_read_only_store_says_why(env, tmp_path, monkeypatch, capsys):
 
 
 def test_stdio_command_forms():
-    """Windows paths with spaces are quoted; posix=False shlex keeps the quotes, which made the path unfindable."""
     from workspace.cli import split_command, stdio_command
-    win = split_command('"C:/Program Files/Python313/python.exe" -m workspace.server --stdio --store me=C:\\kb\\me.git',
-                        windows=True)
-    assert win == ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio", "--store",
-                   "me=C:\\kb\\me.git"]
-    assert split_command('"C:\\Program Files\\Python313\\python.exe" -m x', windows=True) == [
-        "C:\\Program Files\\Python313\\python.exe", "-m", "x"]                          # backslashes kept
-    assert split_command("'/opt/my py/bin/python' -m x", windows=False) == ["/opt/my py/bin/python", "-m", "x"]
-    argv = ["C:/Program Files/Python313/python.exe", "-m", "workspace.server", "--stdio"]
+    assert split_command("'/opt/my py/bin/python' -m x") == ["/opt/my py/bin/python", "-m", "x"]
+    argv = ["/opt/my py/bin/python", "-m", "workspace.server", "--stdio"]
     assert stdio_command("", ["--", *argv]) == argv                 # check --stdio -- CMD ARGS...
 
 
@@ -2325,24 +2357,38 @@ def test_revisions_hold_where_git_converts_line_endings(env, tmp_path, monkeypat
     assert b"\r\n" not in (old / "notes/mqtt.md").read_bytes()
 
 
-def test_lock_is_portable(tmp_path, monkeypatch):
-    """No fcntl (native Windows): the lock falls back to msvcrt."""
-    import builtins, types
+def test_the_service_says_where_it_runs_without_flock(tmp_path, monkeypatch):
+    """The service runs on Linux or macOS; natively on Windows (no fcntl) it says to use Docker or WSL."""
+    import builtins
     from workspace import server
-    calls = []
-    fake = types.SimpleNamespace(LK_NBLCK=2, locking=lambda fd, mode, n: calls.append(mode))
     real_import = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__",
+                        lambda name, *a, **k: (_ for _ in ()).throw(ImportError(name)) if name == "fcntl"
+                        else real_import(name, *a, **k))
+    with pytest.raises(SystemExit, match="On Windows, run it in Docker or WSL"):
+        server.single_instance(tmp_path / "d")
 
-    def imp(name, *a, **k):
-        if name == "fcntl":
-            raise ImportError(name)
-        if name == "msvcrt":
-            return fake
-        return real_import(name, *a, **k)
-    monkeypatch.setattr(builtins, "__import__", imp)
-    fh = server.single_instance(tmp_path / "d")
-    assert calls == [2]
-    fh.close()
+
+def test_what_windows_clients_send_works(env):
+    """The service runs on Linux; its clients and the people writing pages may be on Windows. What reaches the
+    service from them is data: CRLF text in edits, appends and new pages, and backslash paths."""
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_read(AGENT, "ws", "notes\\mqtt.md")
+    assert r["path"] == "notes/mqtt.md"
+    e = svc.t_edit(AGENT, "ws", "notes\\mqtt.md", "## Status\r\n\r\nMosquitto", "## Status\r\n\r\nEclipse Mosquitto",
+                   r["revision"])                                       # CRLF text on an LF page
+    assert e["path"] == "notes/mqtt.md"
+    svc.t_edit(AGENT, "ws", "notes\\mqtt.md", append="- one\r\n- two")
+    data = (ws.path / "notes/mqtt.md").read_bytes()
+    assert b"\r" not in data and b"## Status\n\nEclipse Mosquitto" in data and data.endswith(b"- one\n- two\n")
+    svc.t_create(AGENT, "ws", "notes\\win.md", "\ufeff---\r\ntitle: Win\r\n---\r\n\r\n# Win\r\n\r\n- a\r\n")
+    assert (ws.path / "notes/win.md").is_file()
+    w = svc.t_read(AGENT, "ws", "notes/win.md")
+    assert "\r" not in w["text"] and w["line_endings"].startswith("crlf")
+    svc.t_edit(AGENT, "ws", "notes/win.md", "- a", "- a\n- b", w["revision"])
+    svc.t_edit(AGENT, "ws", "notes/win.md", append="- c")
+    assert (ws.path / "notes/win.md").read_bytes().endswith(b"- a\r\n- b\r\n- c\r\n")
+    assert [h["title"] for h in svc.t_search(AGENT, "win", filters={"title": "Win"})] == ["Win"]
 
 
 @pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])

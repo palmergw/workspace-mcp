@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- **Log lines are never offered as duplicates.** "- 2026-12-12 A3 filed ITEM-2" and "… A4 filed ITEM-2" record
+  two events, but `similar` matched them on the shared item id (and on their words, since "A3" and "A4" were
+  too short to count), and agents unappended their own log lines twice in six runs, leaving the log short. On a
+  log page (frontmatter `type: log`, or a `*-log.md` page) or for lines that start with a date, an append gets no
+  `similar` or `remove_mine_if_duplicate`, and `check` says each line is its own entry: never remove yours. Lines
+  where each names something the other doesn't (a letters-and-digits token of any length: A3 vs A4) are no longer
+  `similar`. The instructions say log entries are never duplicates of each other.
+- **An edit that deletes lines another author appended in the last 10 minutes is refused**, with "its author
+  removes it (the earliest copy stays); never remove other agents' lines". An agent that never filed a row had
+  tried to delete others' duplicate rows with old/new, racing their authors. Changing such a line, deleting your
+  own, or deleting older lines is unaffected; a person tidying up on purpose passes `remove_others=true`. Like
+  `unappend`, "another author" is the caller's identity.
+- **The service no longer targets native Windows; Windows clients stay covered.** CI drops the native Windows
+  job (about 4 minutes on every push): the service runs on Linux (the image, a server) or macOS, and on Windows
+  in Docker or WSL. The Windows-only server code is gone (the `msvcrt` lock, the `%LOCALAPPDATA%` default,
+  Windows quoting in `check --stdio`); started natively on Windows it says to use Docker or WSL. What Windows
+  clients send is tested on Linux, and two gaps were fixed: CRLF text in `old`/`new` on an LF page was refused
+  as "found 0 times", and a `notes\page.md` path wasn't found. CRLF pages, CRLF appends, new pages with CRLF
+  and a BOM, and git `autocrlf` were already covered.
+
 ## 2.7.1 (2026-12-13)
 
 - **`unappend` needs no path.** An append touches one page, which its commit names, so `unappend` finds it from

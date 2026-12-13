@@ -86,7 +86,8 @@ servers may be connected too, each with its own stores: search the one whose sto
   revision you read, not old/new: it never conflicts. `added_since` in the result lists lines added before
   yours since you read. Keep the earliest copy: only if one of those says what yours says, remove yours with
   `edit` unappend='<its append_id>' (no revision). Never remove other agents' lines, or yours because of a line
-  added after it. Appended lines stay in the order they landed; don't move them. `create` adds a file. Never
+  added after it. Log entries are never duplicates of each other: never remove a log line. Appended lines stay
+  in the order they landed; don't move them. `create` adds a file. Never
   write secret values; name where a secret lives instead.
 - Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
   `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
@@ -742,6 +743,7 @@ class Service:
                 raise
             given, path = path, meant
             text, rev, head = s.read_served(path)
+        path = s.rel(path)                               # as stored: '/' even if a client sent '\\'
         r = self.with_rules(who, [s.name], {"store": store, "path": path})
         budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
         out = {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
@@ -763,7 +765,7 @@ class Service:
         return self.index.listing(store, prefix)
 
     def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
-               propose=False, url=None, review=None, append=None, unappend=None):
+               propose=False, url=None, review=None, append=None, unappend=None, remove_others=False):
         if unappend is not None:
             if url:
                 store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
@@ -814,7 +816,8 @@ class Service:
             return self.with_rules(who, [s.name], s.propose(who, path, change, revision, f"Edit {path}"))
         if propose and review:
             raise StoreError("a proposal is reviewed in its pull request; drop review=")
-        r = {"store": s.name, **self.written(s, lambda: s.edit(who, path, edits, revision, review))}
+        r = {"store": s.name, **self.written(s, lambda: s.edit(who, path, edits, revision, review,
+                                                                   remove_others=bool(remove_others)))}
         return self.with_rules(who, [s.name], r)
 
     MAX_FILES = 500
@@ -1000,7 +1003,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
              run: str | None = None, old_string: str | None = None, new_string: str | None = None,
              old_text: str | None = None, new_text: str | None = None, propose: bool = False,
              url: str | None = None, ref: str | None = None, review: str | None = None,
-             append: str | None = None, unappend: str | None = None) -> dict:
+             append: str | None = None, unappend: str | None = None, remove_others: bool = False) -> dict:
         """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
         give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
         read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
@@ -1012,17 +1015,18 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         prose). Give append the revision you read: the result's `added_since` lists lines others added to that
         section before yours (`similar`: those sharing an identifier or most words with yours). Keep the earliest
         copy: only if one says what yours says, remove yours with unappend='<append_id>' (the result's), which
-        needs no revision or path and never conflicts; never remove others' lines. Appended lines stay in the
-        order they landed; don't move them. `run`: your
-        task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
-        as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
+        needs no revision or path and never conflicts; never remove others' lines, and never a log line (each is
+        its own entry). Appended lines stay in the order they landed; don't move them. An edit that deletes lines
+        another author appended in the last 10 minutes is refused; remove_others=true is for a person tidying up.
+        `run`: your task's run ID (or a label on your first write). old_string/new_string and old_text/new_text
+        are accepted as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's
         owners (the only way to change a protected page) and return its link. url= (or ref=): a link a person
         pasted, instead of store and path; its #heading or #L40-L80 narrows the match. review='<what to check>':
         ask a person to look at this run's changes (listed by `reviews`, with a link)."""
         return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
                         _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
-                        review, append, unappend, label=run, store=store, path=path)
+                        review, append, unappend, remove_others, label=run, store=store, path=path)
 
     @mcp.tool()
     def create(ctx: Context, store: str, path: str | None = None, content: str | None = None, run: str | None = None,
@@ -1121,7 +1125,7 @@ def default_data(stdio: bool) -> Path:
         return Path(os.environ["WS_DATA"])
     if not stdio:
         return Path("/data")
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(base) / "workspace-mcp"
 
 
@@ -1253,17 +1257,13 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
 
 
 def _try_lock(fh) -> bool:
-    """An exclusive lock the OS drops when the process dies: flock on POSIX, msvcrt on Windows."""
+    """An exclusive lock the OS drops when the process dies (flock). The service runs on Linux or macOS; on
+    Windows, run it in Docker or WSL (clients on Windows are fine)."""
     try:
         import fcntl
     except ImportError:
-        import msvcrt
-        try:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
+        sys.exit("workspace-mcp runs on Linux or macOS. On Windows, run it in Docker or WSL; clients on Windows "
+                 "connect to it as usual.")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True

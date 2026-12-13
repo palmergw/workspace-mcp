@@ -123,13 +123,10 @@ def cmd_reviews(a):
               f"Mark one done: reviews --store {a.store} --done KEY")
 
 
-def split_command(cmd: str, windows: bool = os.name == "nt") -> list[str]:
-    """A command line as one string -> argv. On Windows shlex keeps quote characters (posix=False, so that
-    backslashes survive), so a quoted path such as "C:/Program Files/Python313/python.exe" loses its quotes here."""
+def split_command(cmd: str) -> list[str]:
+    """A command line as one string -> argv, with POSIX shell quoting."""
     import shlex
-    if not windows:
-        return shlex.split(cmd)
-    return [t[1:-1] if len(t) > 1 and t[0] == t[-1] and t[0] in "\"'" else t for t in shlex.split(cmd, posix=False)]
+    return shlex.split(cmd)
 
 
 def stdio_command(stdio: str, rest: list[str]) -> list[str]:

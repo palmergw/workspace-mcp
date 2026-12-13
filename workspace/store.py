@@ -12,8 +12,8 @@ No MCP code here; server.py wraps this.
 """
 from __future__ import annotations
 
-import base64, collections, contextlib, fnmatch, hashlib, logging, json, math, multiprocessing, os, re, secrets, \
-    random, shutil, sqlite3, subprocess, tempfile, threading, time, urllib.parse
+import base64, collections, contextlib, difflib, fnmatch, hashlib, logging, json, math, multiprocessing, os, re, \
+    secrets, random, shutil, sqlite3, subprocess, tempfile, threading, time, urllib.parse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -538,7 +538,7 @@ class Store:
         service's own environment or keys."""
         if not path or not str(path).strip():
             raise StoreError("give the path of the page (e.g. 'notes/page.md')")
-        p = PurePosixPath(path.strip().lstrip("/"))
+        p = PurePosixPath(path.strip().replace("\\", "/").lstrip("/"))   # a Windows client's notes\a.md
         if not str(p) or str(p) == "." or p.is_absolute() or ".." in p.parts or p.parts[0] == ".git" \
                 or p.suffix != ".md":
             raise StoreError(f"bad path {path!r}: use a relative .md path inside the store")
@@ -1072,7 +1072,8 @@ class Store:
                         **({"pull_request": f"{web}/compare/{self.branch}...{branch}?expand=1"} if web else {})})
         return out
 
-    def edit(self, who: Identity, path: str, edits: list[dict], revision: str, review: str | None = None) -> dict:
+    def edit(self, who: Identity, path: str, edits: list[dict], revision: str, review: str | None = None,
+             remove_others: bool = False) -> dict:
         """Apply every replacement in order, each to the text as the previous one left it, as one commit. Each
         is {old, new, heading?, lines?}. If any fails, nothing is saved."""
         rel = self.rel(path)
@@ -1080,9 +1081,10 @@ class Store:
         if not edits:
             raise StoreError("no edits: give old and new, or edits=[{old, new}, ...]")
         with self.lock:
-            return self._attempts(lambda: self._edit_locked(who, rel, edits, revision, review))
+            return self._attempts(lambda: self._edit_locked(who, rel, edits, revision, review, remove_others))
 
-    def _edit_locked(self, who: Identity, rel: str, edits: list[dict], revision: str, review: str | None) -> dict:
+    def _edit_locked(self, who: Identity, rel: str, edits: list[dict], revision: str, review: str | None,
+                     remove_others: bool = False) -> dict:
         """If others changed the page since `revision`, the edits are applied to the page as the caller read it
         and merged with the current page (git merge-file): refused only when the changes overlap or touch."""
         text, current = self.read_raw(rel)
@@ -1116,11 +1118,55 @@ class Store:
                         "unchanged": f"already {did}" + (f" (by {', '.join(by[:3])})" if by else "")
                                      + "; nothing to do"}
             text, merged = out.decode("utf-8"), True
+        if not remove_others:
+            theirs = self.others_fresh_appends_removed(rel, who, self.read_raw(rel)[0], text)
+            if theirs:
+                raise StoreError(f"your edit deletes lines other agents just appended: {'; '.join(theirs[:5])}. If "
+                                 f"one is a duplicate, its author removes it (the earliest copy stays); never remove "
+                                 f"other agents' lines. A person tidying up on purpose can send the same edit with "
+                                 f"remove_others=true.")
         r = self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
         if merged:
             r["merged"] = ("others changed this page since your revision, in other places: your edit was applied "
                            "on top of their changes. Read the page again before relying on the rest of it.")
         return r
+
+    FRESH_APPEND_SECONDS = 600
+
+    def others_fresh_appends_removed(self, rel: str, who: Identity, before: str, after: str) -> list[str]:
+        """Lines that going from `before` (the page at HEAD) to `after` deletes and that another author
+        appended in the last FRESH_APPEND_SECONDS, as 'line (by X, N s ago)'. Such a line's author removes it
+        if it's a duplicate (keep the earliest copy); an agent tidying others' fresh lines races them."""
+        b, a = before.split("\n"), after.split("\n")
+        deleted = [i + 1 for op, i1, i2, _, _ in difflib.SequenceMatcher(None, b, a).get_opcodes()
+                   if op == "delete" for i in range(i1, i2) if b[i].strip()]
+        if not deleted:
+            return []
+        now = int(time.time())
+        cutoff = self.git("rev-list", "-1", f"--before={now - self.FRESH_APPEND_SECONDS}", "HEAD",
+                          check=False).strip()
+        out = self.git("blame", "--porcelain", f"{cutoff}..HEAD" if cutoff else "HEAD", "--", rel, check=False)
+        meta: dict[str, dict] = {}
+        line_of: dict[int, str] = {}
+        cur = None
+        for line in out.splitlines():
+            h = BLAME_HEADER.fullmatch(line)
+            if h:
+                cur = h[1]
+                line_of[int(h[3])] = cur
+                meta.setdefault(cur, {})
+            elif cur and not line.startswith("\t") and " " in line:
+                k, _, v = line.partition(" ")
+                if k in ("author", "author-time", "summary"):
+                    meta[cur][k] = v
+        hits = []
+        for n in deleted:
+            m = meta.get(line_of.get(n, ""), {})
+            age = now - int(m.get("author-time", 0))
+            if re.fullmatch(rf"Append to {re.escape(rel)}( \(.*\))?", m.get("summary", "")) \
+                    and m.get("author") != who.name and age < self.FRESH_APPEND_SECONDS:
+                hits.append(f"{b[n - 1].strip()!r} (by {m['author']}, {age} s ago)")
+        return hits
 
     def append(self, who: Identity, path: str, text: str, heading: str | None = None,
                review: str | None = None, revision: str | None = None) -> dict:
@@ -1142,7 +1188,13 @@ class Store:
                 r["append_id"] = f"{r['commit']}:{first}-{first + len(added) - 1}"
                 if since is not None:
                     r.update(since)
-                    if since.get("added_since"):
+                    mine = [x for x in added if x.strip()]
+                    log = (str(parse_frontmatter(page).get("type", "")).lower() == "log" or rel.endswith("-log.md")
+                           or all(LOG_LINE.match(x) for x in mine))
+                    if since.get("added_since") and log:
+                        r["check"] = ("this is a log: each line is its own entry, never a duplicate of another, "
+                                      "even when it names the same item. Never remove yours. Do nothing.")
+                    elif since.get("added_since"):
                         where = "section" if heading else "page"
                         sim = similar_lines([x for x in added if x.strip()], since["added_since"])
                         r["similar"] = sim
@@ -1408,6 +1460,8 @@ def apply_edit(text: str, old: str | None, new: str | None, heading: str | None 
         raise StoreError("new text is missing; give new='' to delete the old text")
     if line_endings(text) == "crlf" and "\r" not in old + new:
         old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")   # quoted from read, which shows LF
+    elif line_endings(text) != "crlf" and "\r\n" in old + new:
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")   # a Windows client's CRLF text
     rows = text.split("\n")
     lo, hi = scope_span(text, heading, lines)
     before, scope, after = "\n".join(rows[:lo - 1]), "\n".join(rows[lo - 1:hi]), "\n".join(rows[hi:])
@@ -1438,6 +1492,8 @@ BLAME_HEADER = re.compile(r"([0-9a-f]{40}) (\d+) (\d+)(?: \d+)?")   # git blame 
 ID_TOKEN = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]{3,}")   # letters and digits
 LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)|(https?://[^\s)>\]|]+)")
 WORD = re.compile(r"[a-z0-9]+")
+SHORT_ID = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]+")
+LOG_LINE = re.compile(r"\s*(?:[-*+]\s+|\d+[.)]\s+|\|\s*)?[\[(*`]*\d{4}-\d{2}-\d{2}")  # starts with a date
 STOPWORDS = frozenset("the and for with from that this are was were not but has have its into per via use one "
                       "all any can our out see new now".split())
 
@@ -1452,11 +1508,15 @@ def similar_lines(mine: list[str], others: list[str]) -> list[str]:
 
     def words(line: str) -> set[str]:
         return {w for w in WORD.findall(line.lower()) if len(w) > 2 and w not in STOPWORDS}
+    def tags(line: str) -> set[str]:                     # A3, ITEM-2: short ones too
+        return {t.lower() for t in SHORT_ID.findall(line)}
     out = []
     for o in others:
-        oi, ow = ids(o), words(o)
+        oi, ow, ot = ids(o), words(o), tags(o)
         for m in mine:
-            mi, mw = ids(m), words(m)
+            mi, mw, mt = ids(m), words(m), tags(m)
+            if (mt - ot) and (ot - mt):                  # each names something the other doesn't (A3 vs A4)
+                continue
             if mi & oi:
                 out.append(o)
                 break

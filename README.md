@@ -154,7 +154,7 @@ claude mcp add my-notes -- uv run -q --directory ~/workspace-mcp --no-project --
 Other clients take the same command and arguments in their MCP config (Copilot CLI: a `"type": "local"` server
 in `~/.copilot/mcp-config.json`). Writes are authored as you: your git `user.name` and `user.email`, or `WS_USER` (and
 `WS_USER_EMAIL`) if set. Clones and the index go
-in `WS_DATA` (default `~/.local/share/workspace-mcp`, `%LOCALAPPDATA%\workspace-mcp` on Windows); give each
+in `WS_DATA` (default `~/.local/share/workspace-mcp`); give each
 instance its own. To check one: `python -m workspace.cli check --write --stdio "<the command above>"`.
 
 Several small instances side by side are fine: a team's shared one over HTTP and your own over stdio, each
@@ -227,8 +227,9 @@ WS_SLOW=1 ...                                                                   
 tests/quickstart.sh [desktop]          # the quick start as written, in Docker (desktop: mounts owned by another uid)
 ```
 
-The suite runs on Windows too (CI runs it on every push); tests that need POSIX features, such as creating
-symlinks, are skipped there with the reason (`pytest -rs` lists them). A test that hangs fails after 5 minutes.
+The service runs on Linux (the image, or a server) or macOS; on Windows, run it in Docker or WSL. Its clients,
+and the people writing pages, can be on any OS: what they send (CRLF pages and text, a BOM, `notes\page.md`
+paths) is tested on Linux like everything else. A test that hangs fails after 5 minutes.
 Without Python and git locally, run the tests in a container:
 
 ```sh
