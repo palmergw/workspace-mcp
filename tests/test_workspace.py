@@ -414,7 +414,10 @@ def test_similar_lines_hint():
         ["- after cert renewal restart traefik"]
     assert similar_lines(["- unique row about printers"], ["- the backup job ran", "- 2026-12-13 done"]) == []
     assert similar_lines(["- Same"], ["- same", "- other"]) == ["- same"]
-    assert similar_lines(["- 2026-12-12 A4 filed ITEM-2"], ["- 2026-12-12 A3 filed ITEM-2"]) == []     # two events
+    # Round 15: no "actor" rule. Whether lines are separate entries is the page's call (a log page gets no
+    # `similar` at all); elsewhere a shared identifier is a likely duplicate, whatever word follows a date.
+    assert similar_lines(["- 2026-12-12: TX ack mailbox stalls after token rotation (ITEM-2)"],
+                         ["- 2026-12-12: Texas ack mailbox stalls after token rotation (ITEM-2)"]) != []
     for a, b in (("- X stalls when the token rotates (ITEM-2, x509 renewal).",                       # round 14
                   "- X stalls when the token rotates (ITEM-2, see R273)."),
                  ("- X stalls when the token rotates (ITEM-1, by A1).", "- X stalls when the token rotates (ITEM-1, by A2)."),
@@ -483,6 +486,14 @@ def test_deleting_lines_others_just_appended_is_refused(env, monkeypatch):
     with pytest.raises(StoreError, match=r"'- ITEM-7 theirs' \(by agent-2"):
         svc.t_edit(AGENT, "ws", "notes/rows.md", "- ITEM-7 theirs\n- ITEM-7 mine", "- ITEM-7 theirs and mine",
                    rev(ws, "notes/rows.md"))
+    svc.t_edit(a2, "ws", "notes/rows.md", append="| ITEM-5 | Fifth row text |")             # round 15: a table
+    with pytest.raises(StoreError, match=r"'\| ITEM-5 \| Fifth row text \|' \(by agent-2"):  # row replaced by
+        svc.t_edit(AGENT, "ws", "notes/rows.md", "| ITEM-5 | Fifth row text |",                # another row
+                   "| ITEM-9 | Something else |", rev(ws, "notes/rows.md"))
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "| ITEM-5 | Fifth row text |", "| ITEM-5 | Fifth row, fixed |",
+               rev(ws, "notes/rows.md"))                                               # same row, edited: fine
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "| ITEM-5 | Fifth row, fixed |\n", "", rev(ws, "notes/rows.md"),
+               remove_others=True)
     with pytest.raises(StoreError, match=r"'- ITEM-7 theirs' \(by agent-2"):                 # or replacing it
         svc.t_edit(AGENT, "ws", "notes/rows.md", "- ITEM-7 theirs", "- something else entirely",
                    rev(ws, "notes/rows.md"))
@@ -2639,3 +2650,13 @@ def test_store_template_is_valid_and_a_broken_manifest_is_reported(env):
     push_owner_change(env, {"store.yaml": "kind: workspace\npurpose: one: two\n"})
     st = {s["store"]: s for s in env["svc"].t_stores(AGENT)}
     assert "not valid YAML (line 2)" in st["ws"]["error"] and st["docs"]["kind"] == "mirror"
+
+
+def test_changed_in_place():
+    from workspace.store import changed_in_place
+    assert changed_in_place("| ITEM-5 | Fifth row text |", "| ITEM-5 | Fifth row, done |")
+    assert not changed_in_place("| ITEM-5 | Fifth row text |", "| ITEM-9 | Something else |")   # pipes don't count
+    assert not changed_in_place("| a | Fifth row text |", "| b | Something else |")
+    assert changed_in_place("| a | Fifth row text |", "| a | Fifth row text, done |")
+    assert changed_in_place("- para", "- para (edited)") and not changed_in_place("- para", "- other stuff here")
+    assert changed_in_place("- see [doc](ops/backup.md)", "- read [the doc](ops/backup.md) first")

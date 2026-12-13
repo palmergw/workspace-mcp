@@ -1162,7 +1162,7 @@ class Store:
 
     def others_fresh_appends_removed(self, rel: str, who: Identity, before: str, after: str) -> list[str]:
         """Lines that going from `before` (the page at HEAD) to `after` removes (deletes, merges into fewer
-        lines, or replaces with something unlike it; changing one in place is fine) and that another author
+        lines, or replaces with another line; changing one in place is fine: changed_in_place) and that another author
         appended in the last FRESH_APPEND_SECONDS, as 'line (by X, N s ago)'. Such a line's author removes it
         if it's a duplicate (keep the earliest copy); an agent tidying others' fresh lines races them."""
         b, a = before.split("\n"), after.split("\n")
@@ -1172,9 +1172,8 @@ class Store:
                 deleted += [i + 1 for i in range(i1, i2) if b[i].strip()]
             elif op == "replace":                        # merged into fewer lines, or replaced by something else
                 shrink = i2 - i1 > j2 - j1
-                deleted += [i + 1 for i in range(i1, i2) if b[i].strip() and (shrink or not (
-                    similar_lines([b[i]], a[j1:j2]) or any(difflib.SequenceMatcher(None, b[i], x).ratio() >= 0.5
-                                                           for x in a[j1:j2])))]
+                deleted += [i + 1 for i in range(i1, i2) if b[i].strip() and (
+                    shrink or not any(changed_in_place(b[i], x) for x in a[j1:j2]))]
         if not deleted:
             return []
         now = int(time.time())
@@ -1526,32 +1525,41 @@ BLAME_HEADER = re.compile(r"([0-9a-f]{40}) (\d+) (\d+)(?: \d+)?")   # git blame 
 ID_TOKEN = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]{3,}")   # letters and digits
 LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)|(https?://[^\s)>\]|]+)")
 WORD = re.compile(r"[a-z0-9]+")
-DATED_ACTOR = re.compile(r"\s*(?:[-*+]\s+|\d+[.)]\s+)?[\[(*`]*\d{4}-\d{2}-\d{2}(?:[ T][\d:]+)?[\])*`]*"
-                         r"[\s:,-]+[*`]*([A-Za-z0-9][\w.-]*)")   # a dated bullet's first word: its actor (not tables)
 STOPWORDS = frozenset("the and for with from that this are was were not but has have its into per via use one "
                       "all any can our out see new now".split())
+
+
+def line_ids(line: str) -> set[str]:
+    """A line's identifier-like tokens (letters and digits, e.g. ABC0012345, ITEM-2) and link targets."""
+    return {t.lower() for t in ID_TOKEN.findall(line)} | {(a or b).rstrip("/").lower()
+                                                          for a, b in LINK_TARGET.findall(line)}
+
+
+def changed_in_place(old: str, new: str) -> bool:
+    """Whether `new` is `old` edited rather than replaced by another line: it keeps one of old's identifiers;
+    with none to keep, it shares most words or most characters (a table row compared by its cells, since
+    every row shares the pipes)."""
+    ids = line_ids(old)
+    if ids:
+        return bool(ids & line_ids(new))
+    cells = lambda x: " ".join(c.strip() for c in x.strip().strip("|").split("|")) if x.lstrip().startswith("|") \
+        else x.strip()
+    return bool(similar_lines([old], [new])) or difflib.SequenceMatcher(None, cells(old), cells(new)).ratio() >= 0.5
 
 
 def similar_lines(mine: list[str], others: list[str]) -> list[str]:
     """The lines of `others` that may say what a line of `mine` says: they share an identifier-like token
     (letters and digits, e.g. ABC0012345) or a link target, the same words, or most of its words. A hint for
     the agent, which judges; a different wording with none of these is missed."""
-    def ids(line: str) -> set[str]:
-        return {t.lower() for t in ID_TOKEN.findall(line)} | {(a or b).rstrip("/").lower()
-                                                               for a, b in LINK_TARGET.findall(line)}
+    ids = line_ids
 
     def words(line: str) -> set[str]:
         return {w for w in WORD.findall(line.lower()) if len(w) > 2 and w not in STOPWORDS}
-    def actor(line: str) -> str | None:                  # '- 2026-12-12 A3 filed ITEM-2' -> 'a3'
-        a = DATED_ACTOR.match(line)
-        return a[1].lower() if a else None
     out = []
     for o in others:
-        oi, ow, oa = ids(o), words(o), actor(o)
+        oi, ow = ids(o), words(o)
         for m in mine:
-            mi, mw, ma = ids(m), words(m), actor(m)
-            if ma and oa and ma != oa:                   # two dated entries by different actors: two events
-                continue
+            mi, mw = ids(m), words(m)
             if mi & oi:
                 out.append(o)
                 break

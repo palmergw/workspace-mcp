@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **"Changed in place" is judged by identity, not resemblance.** Replacing another author's fresh table row
+  with a different row passed the guard, because rows share their pipes and layout (character ratio 0.5–0.75
+  between unrelated rows). A line that carries an identifier (ITEM-5, a link target) now counts as changed in
+  place only if the replacement keeps one of them; a line with none falls back to shared words or characters,
+  table rows compared by cell text.
+- **The actor rule is gone.** It kept dated bullets apart when the word after the date differed, which hid real
+  duplicates on ordinary pages ("2026-12-12: Texas ack mailbox stalls…" vs "…: TX ack mailbox stalls…").
+  It existed for log sections on ordinary pages; since 2.8.1 a log is decided by the page (and the convention
+  puts logs in `*-log.md`), so nothing is left for it to protect. A shared identifier is a likely duplicate
+  wherever the page isn't a log.
+
 ## 2.8.1 (2026-12-13)
 
 - **A log is decided by the page, not by a line starting with a date** (a 2.8.0 regression). An index whose table
