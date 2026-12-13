@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.6.0 (2026-12-12)
 
 - **`append` takes the revision the agent read, and lists what others added since.** With no revision to check,
   two agents that each read a list, found their entry missing and appended both landed; the stale-revision refusal
