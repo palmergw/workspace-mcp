@@ -135,8 +135,13 @@ def test_stale_revision_refused_without_echoing_the_current_one(env):
                                          r"the text you are changing\. Read it again") as e:
         svc.t_edit(AGENT, "ws", "notes/traefik.md", "Running on host-a", "Runs on host-a", old)
     assert rev(ws, "notes/traefik.md") not in str(e.value)
-    with pytest.raises(StoreError, match="changed since you read it"):
+    with pytest.raises(StoreError, match="'PLACEHOLDER' is not a revision: give the 40-character revision"):
         svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", "PLACEHOLDER")
+    with pytest.raises(StoreError, match=r"1111111111\d\d… is not a revision of notes/traefik.md \(in its last 500"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "Restart", "Reload", "1" * 40)     # a mistyped hash
+    with pytest.raises(StoreError, match=r"your old text isn't in the version you named \(.{12}…\): old text found "
+                                         r"0 times"):
+        svc.t_edit(AGENT, "ws", "notes/traefik.md", "host-b", "host-c", old)        # quoted from a later read
 
 
 def test_change_by_another_writer_is_seen_before_the_check(env):
@@ -179,7 +184,7 @@ def test_edits_to_other_parts_of_a_page_merge_instead_of_being_refused(env):
         "notes/board.md")[0] and "status: closed" in ws.read_raw("notes/board.md")[0]
     with pytest.raises(StoreError, match="overlaps the text you are changing"):
         svc.t_edit(AGENT, "ws", "notes/board.md", "status: open", "status: held", r0, heading="Team 6")
-    with pytest.raises(StoreError, match="changed since you read it"):
+    with pytest.raises(StoreError, match="is not a revision of notes/board.md"):
         svc.t_edit(AGENT, "ws", "notes/board.md", "x", "y", "0" * 40)              # not a past revision
 
 
@@ -294,12 +299,14 @@ def test_append_with_a_revision_lists_what_others_added_since(env):
     assert r["added_since"] == [] and "check" not in r
     svc.t_edit(OWNER, "ws", "notes/dup.md", "y\n", "y2\n", rev(ws, "notes/dup.md"))   # another section: not listed
     r = svc.t_edit(a2, "ws", "notes/dup.md", append="- Beta, reworded", heading="Known", revision=r0)
-    assert r["added_since"] == ["- beta"] and "remove yours" in r["check"]
-    assert r["remove_mine"] == {"old": "- Beta, reworded\n", "new": "", "lines": "7-8"}
-    svc.t_edit(a2, "ws", "notes/dup.md", revision=r["revision"], edits=[r["remove_mine"]])   # as the check says
+    assert r["added_since"] == ["- beta"] and "remove yours with edit unappend=" in r["check"]
+    assert r["similar"] == [] and "remove_mine_if_duplicate" not in r and r["append_id"] == f"{r['commit']}:7-7"
+    assert r["check"].endswith("Otherwise do nothing.") and "Keep the earliest copy" in r["check"]
+    svc.t_edit(a2, "ws", "notes/dup.md", unappend=r["append_id"])     # one word in common: the agent judges
     assert ws.read_raw("notes/dup.md")[0] == "# D\n\n## Known\n\n- alpha\n- beta\n\n## Other\n\ny2\n"
     r = svc.t_edit(a2, "ws", "notes/dup.md", append="- z", revision=r0)                 # no heading: the page
-    assert r["added_since"] == ["- beta", "y2"]
+    assert r["added_since"] == ["- beta", "y2"] and r["similar"] == [] and "remove_mine_if_duplicate" not in r
+    assert "none shares an identifier" in r["check"] and r["check"].endswith("Otherwise do nothing.")
     r = svc.t_edit(a2, "ws", "notes/dup.md", append="- q", revision="1" * 40)
     assert "added_since" not in r and "can't be listed" in r["added_since_unknown"]
     me = dataclasses.replace(AGENT, run=svc.resolve_run("dups", AGENT))
@@ -318,23 +325,103 @@ def test_append_with_a_revision_lists_what_others_added_since(env):
                       revision=rn)["added_since"] == ["- l1"]
 
 
-def test_an_exact_repeat_appended_since_can_be_removed_as_the_result_says(env):
+def test_unappend_removes_exactly_the_appended_lines_wherever_they_now_sit(env):
+    """Round 11: removing an appended line by old/new was refused 12 times for touching lines others added or
+    removed next to it. unappend follows the line (git blame) and needs no revision."""
     svc, ws = env["svc"], env["ws"]
+    a2, a3 = Identity("agent-2", "pytest"), Identity("agent-3", "pytest")
     svc.t_create(OWNER, "ws", "notes/rep.md", "# R\n\n## List\n\n- a\n\n## Next\n\nx\n")
     r0 = rev(ws, "notes/rep.md")
     svc.t_edit(OWNER, "ws", "notes/rep.md", append="- same", heading="List")
     r = svc.t_edit(AGENT, "ws", "notes/rep.md", append="- same", heading="List", revision=r0)
-    assert r["added_since"] == ["- same"]
-    with pytest.raises(StoreError, match="2 times"):                       # why the result scopes it
-        svc.t_edit(AGENT, "ws", "notes/rep.md", "- same\n", "", r["revision"])
-    svc.t_edit(AGENT, "ws", "notes/rep.md", revision=r["revision"], edits=[r["remove_mine"]])
-    assert ws.read_raw("notes/rep.md")[0] == "# R\n\n## List\n\n- a\n- same\n\n## Next\n\nx\n"
-    svc.t_create(OWNER, "ws", "notes/rep2.md", "# R\n\nText.\n")                     # with a paragraph break,
-    r0 = rev(ws, "notes/rep2.md")                                                       # at the end of the file
-    svc.t_edit(OWNER, "ws", "notes/rep2.md", append="\nSame.")
-    r = svc.t_edit(AGENT, "ws", "notes/rep2.md", append="\nSame.", revision=r0)
-    svc.t_edit(AGENT, "ws", "notes/rep2.md", revision=r["revision"], edits=[r["remove_mine"]])
-    assert ws.read_raw("notes/rep2.md")[0] == "# R\n\nText.\n\nSame.\n"
+    assert r["added_since"] == ["- same"] and r["similar"] == ["- same"]
+    svc.t_edit(a2, "ws", "notes/rep.md", append="- after", heading="List")           # right next to it
+    svc.t_edit(a3, "ws", "notes/rep.md", "- a\n", "- a\n- first\n", rev(ws, "notes/rep.md"))   # shifts it down
+    u = svc.t_edit(AGENT, "ws", "notes/rep.md", unappend=r["append_id"])            # the second '- same' only
+    assert u["removed"] == 1 and u["commit"]
+    assert ws.read_raw("notes/rep.md")[0] == "# R\n\n## List\n\n- a\n- first\n- same\n- after\n\n## Next\n\nx\n"
+    again = svc.t_edit(AGENT, "ws", "notes/rep.md", unappend=r["append_id"])
+    assert again["removed"] == 0 and again["unchanged"].startswith("already removed by agent-test (commit ")
+    p = svc.t_edit(OWNER, "ws", "notes/rep.md", append="- para", heading="List")
+    svc.t_edit(a2, "ws", "notes/rep.md", "- para", "- para (edited)", p["revision"])
+    with pytest.raises(StoreError, match=r"your appended line was changed by agent-2 \(commit .{12}\), so it wasn't"):
+        svc.t_edit(OWNER, "ws", "notes/rep.md", unappend=p["append_id"])
+    with pytest.raises(StoreError, match="is not lines an append added"):
+        svc.t_edit(OWNER, "ws", "notes/rep.md", unappend=f"{p['commit']}:1-1")
+    created = svc.t_create(OWNER, "ws", "notes/made.md", "# M\n\n- a\n")             # not an append: refused
+    with pytest.raises(StoreError, match="is not lines an append added to notes/made.md"):
+        svc.t_edit(OWNER, "ws", "notes/made.md", unappend=f"{created['commit']}:3-3")
+    for bad in ("nope", "abc:0-1", "abcdef1:3-2"):
+        with pytest.raises(StoreError, match="unappend takes the append_id"):
+            svc.t_edit(OWNER, "ws", "notes/rep.md", unappend=bad)
+    with pytest.raises(StoreError, match="unappend removes"):
+        svc.t_edit(OWNER, "ws", "notes/rep.md", "a", "b", unappend=p["append_id"])
+    svc.t_create(OWNER, "ws", "notes/rep2.md", "# R\n\nText.\n")                     # a paragraph break too
+    q = svc.t_edit(AGENT, "ws", "notes/rep2.md", append="\nSame.\nTwo.")
+    assert q["append_id"].endswith(":4-6")
+    svc.t_edit(OWNER, "ws", "notes/rep2.md", append="\nLater.")
+    svc.t_edit(AGENT, "ws", "notes/rep2.md", unappend=q["append_id"])
+    assert ws.read_raw("notes/rep2.md")[0] == "# R\n\nText.\n\nLater.\n"
+    svc.t_create(OWNER, "ws", "notes/para.md", "# P\n\nText.\n")                      # paragraph, then edited:
+    q = svc.t_edit(AGENT, "ws", "notes/para.md", append="\nMine.")                    # its blank line is not
+    svc.t_edit(OWNER, "ws", "notes/para.md", "Mine.", "Mine, edited.", q["revision"])   # removed on its own
+    with pytest.raises(StoreError, match="was changed by owner"):
+        svc.t_edit(AGENT, "ws", "notes/para.md", unappend=q["append_id"])
+    assert ws.read_raw("notes/para.md")[0] == "# P\n\nText.\n\nMine, edited.\n"
+    svc.t_create(OWNER, "ws", "notes/para2.md", "# P\n\nText.\n")                     # paragraph, then removed
+    q = svc.t_edit(AGENT, "ws", "notes/para2.md", append="\nMine.")
+    svc.t_edit(OWNER, "ws", "notes/para2.md", "\nMine.\n", "", q["revision"])
+    assert svc.t_edit(AGENT, "ws", "notes/para2.md", unappend=q["append_id"])["unchanged"].startswith(
+        "already removed by owner")
+
+
+@pytest.mark.parametrize("same, order", [(False, 1), (True, 1), (True, -1)])
+def test_four_agents_filing_one_item_keep_exactly_the_earliest_copy(env, same, order):
+    """Round 11: with 4 agents racing on one item, following `check` leaves the first copy and only it, also when
+    the copies are identical (blame must still tell them apart)."""
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(OWNER, "ws", "notes/idx.md", "# Index\n\n| id | what |\n|---|---|\n| ABC0000001 | old |\n")
+    r0 = rev(ws, "notes/idx.md")
+    results = {}
+
+    def one(i):
+        results[i] = svc.t_edit(Identity(f"agent-{i}", "pytest"), "ws", "notes/idx.md",
+                                append="| ABC0012345 | filed |" if same else f"| ABC0012345 | filed by {i} |",
+                                revision=r0)
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    first = [i for i, r in results.items() if not r["added_since"]]
+    assert len(first) == 1 and "remove_mine_if_duplicate" not in results[first[0]]
+    for i, r in sorted(results.items(), key=lambda kv: order * int(kv[1]["append_id"].split("-")[-1])):
+        if r.get("remove_mine_if_duplicate"):
+            svc.t_edit(Identity(f"agent-{i}", "pytest"), "ws", "notes/idx.md", unappend=r["remove_mine_if_duplicate"])
+    rows = [x for x in ws.read_raw("notes/idx.md")[0].splitlines() if "ABC0012345" in x]
+    assert rows == ["| ABC0012345 | filed |" if same else f"| ABC0012345 | filed by {first[0]} |"]
+
+
+def test_similar_lines_hint():
+    from workspace.store import similar_lines
+    assert similar_lines(["| INC0901102 | disk full on nas |"], ["| inc0901102 | NAS disk |", "| INC0901103 | x |"]) \
+        == ["| inc0901102 | NAS disk |"]
+    assert similar_lines(["- see [runbook](ops/backup.md)"], ["- [Backups](ops/backup.md) done"]) == \
+        ["- [Backups](ops/backup.md) done"]
+    assert similar_lines(["- restart the traefik ingress after cert renewal"],
+                         ["- after cert renewal restart traefik", "- renew the cert"]) == \
+        ["- after cert renewal restart traefik"]
+    assert similar_lines(["- unique row about printers"], ["- the backup job ran", "- 2026-12-13 done"]) == []
+    assert similar_lines(["- Same"], ["- same", "- other"]) == ["- same"]
+    assert similar_lines(["| ABC0000007 | open | platform team | 2026-12-13 |"],          # other item, same words
+                         ["| ABC0000009 | open | platform team | 2026-12-13 |"]) == []
+
+
+def test_an_edit_others_already_made_says_so_instead_of_no_change(env):
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(OWNER, "ws", "notes/gone.md", "# G\n\n- a\n- dup\n- b\n")
+    r0 = rev(ws, "notes/gone.md")
+    svc.t_edit(Identity("agent-2", "pytest"), "ws", "notes/gone.md", "- dup\n", "", r0)
+    r = svc.t_edit(AGENT, "ws", "notes/gone.md", "- dup\n", "", r0)
+    assert r["unchanged"] == "already removed (by agent-2); nothing to do" and r["commit"] is None
 
 
 def test_a_blank_line_between_list_items_or_table_rows_is_dropped_when_appending():
@@ -1923,19 +2010,21 @@ def test_mcp_over_http(env, mode, caplog):
                        env["ws"].read_raw("notes/mqtt.md")[1])            # someone else edits in between
             bad = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old": "listens on 1883/tcp",
                                              "new": "x", "revision": rv})
-            assert bad.is_error and "changed since you read it" in bad.content[0].text
+            assert bad.is_error and "your old text isn't in the version you named" in bad.content[0].text
             ap = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "append": "- checked",
                                             "revision": rv})
             got = json.loads(ap.content[0].text) if not ap.is_error else {}
             assert got.get("revision") and any("router must still" in x for x in got["added_since"]), ap.content
+            un = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "unappend": got["append_id"]})
+            assert not un.is_error and json.loads(un.content[0].text)["removed"] == 1, un.content
             bad = await s.call_tool("edit", {"store": "ws", "path": "handbook/rules.md", "old": "x", "new": "y",
                                              "revision": rv})
             assert bad.is_error and "protected" in bad.content[0].text
     asyncio.run(go())
     log_ = remote_log(env["bare"], "%an|%(trailers:key=Client,valueonly,separator=%x2c)|"
                       "%(trailers:key=Session,valueonly,separator=%x2c)|R:%(trailers:key=Run,valueonly,separator=%x2c)")
-    assert log_[0].split("|")[1] == f"probe-{mode}"      # the append
-    log_ = log_[1:]
+    assert log_[0].split("|")[1] == log_[1].split("|")[1] == f"probe-{mode}"      # the unappend, the append
+    log_ = log_[2:]
     assert log_[0].startswith("owner|pytest|")
     author, client, session, _ = log_[1].split("|")
     assert client == f"probe-{mode}"
@@ -1946,7 +2035,7 @@ def test_mcp_over_http(env, mode, caplog):
     else:
         assert author == "alice@corp.example" and runs == ["gw-run-1", "gw-run-1"]   # gateway header used as is
         via = [x for x in remote_log(env["bare"], "%ae|%(trailers:key=Via,valueonly)") if x.strip()]
-        assert via[0] == via[2] == "alice@corp.example|gw" and via[1].startswith("owner@")
+        assert via[0] == via[1] == via[3] == "alice@corp.example|gw" and via[2].startswith("owner@")
     lines = [json.loads(r.getMessage()) for r in caplog.records if r.name == "workspace-mcp.audit"]
     edits = [l for l in lines if l["tool"] == "edit"]
     assert edits[0]["ok"] and edits[0]["store"] == "ws" and edits[0]["path"] == "notes/mqtt.md" and edits[0]["commit"]

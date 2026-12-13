@@ -51,6 +51,10 @@ class Stale(StoreError):
     """The page isn't what the caller read, or isn't there: the clone may be behind the remote."""
 
 
+class Unchanged(Exception):
+    """Inside a write: nothing to do (e.g. the lines to remove are already gone); the message says why."""
+
+
 class PushRace(StoreError):
     """Another writer pushed first: fetch and redo the write on top of theirs."""
 
@@ -695,15 +699,7 @@ class Store:
     def stale_error(self, rel: str, expected: str, overlap: bool = False, added: list[str] | None = None) -> Stale:
         """The current revision is not echoed: the agent must read the file again, so a passing check means it
         saw the current text. (An edit whose text nobody else touched is merged instead: see edit.)"""
-        who = []
-        try:
-            for c in self.history(rel, limit=10):
-                if self._blob_at(c["commit"], rel) == expected:
-                    break
-                if c["author"] not in who:
-                    who.append(c["author"])
-        except StoreError:
-            pass
+        who = self.changed_by(rel, expected)
         by = f" (changed by {', '.join(who[:3])})" if who else ""
         if added is not None:                            # both sides only added lines, at the same place
             shown = "; ".join(repr(line) for line in added[-10:]) + (f" (and {len(added) - 10} more)"
@@ -716,6 +712,19 @@ class Store:
         what = ", and the change overlaps the text you are changing" if overlap else ""
         return Stale(f"{rel} changed since you read it{by}{what}. Read it again (the section you are changing is "
                      f"enough) and redo the edit with the revision that read returns.")
+
+    def changed_by(self, rel: str, revision: str) -> list[str]:
+        """Authors of the page's commits since `revision` (newest first, up to its last 10 commits)."""
+        who: list[str] = []
+        try:
+            for c in self.history(rel, limit=10):
+                if self._blob_at(c["commit"], rel) == revision:
+                    break
+                if c["author"] not in who:
+                    who.append(c["author"])
+        except StoreError:
+            pass
+        return who
 
     def past_version(self, rel: str, revision: str, depth: int = 500) -> bytes | None:
         """The page's text at `revision`, if that was its content at one of its last `depth` commits."""
@@ -1080,18 +1089,30 @@ class Store:
             text = apply_edits(text, edits)
         else:
             base = self.past_version(rel, revision)
-            if base is None:
-                raise self.stale_error(rel, revision)
+            if base is None:                             # Stale: a pull may bring it (read on another instance)
+                if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
+                    raise StoreError(f"{revision!r} is not a revision: give the 40-character revision read returned, "
+                                f"copied exactly, or read {rel} again")
+                raise Stale(f"{revision[:12]}… is not a revision of {rel} (in its last 500 changes): check it was "
+                            f"copied exactly from a read of this page, or read it again and redo the edit")
             try:
                 mine = apply_edits(base.decode("utf-8"), edits)
-            except StoreError:                           # not what that revision says: they read a later one
-                raise self.stale_error(rel, revision) from None
+            except StoreError as e:
+                raise Stale(f"your old text isn't in the version you named ({revision[:12]}…): "
+                            f"{str(e).split('. ')[0].rstrip('.')}. Quote it from "
+                            f"that read, or read {rel} again and redo the edit with the revision it returns") from None
             out = merge_text(text.encode(), base, mine.encode())
             if out is None:
                 hunks = conflict_hunks(text.encode(), base, mine.encode())
                 add_add = bool(hunks) and all(not any(x.strip() for x in b) for _, b, _ in hunks)
                 theirs = [x for c, _, _ in hunks for x in c if x.strip()]   # what others added at that place
                 raise self.stale_error(rel, revision, overlap=True, added=theirs if add_add and theirs else None)
+            if out.decode("utf-8") == text:              # others already made this change
+                by = self.changed_by(rel, revision)
+                did = "removed" if all(not e.get("new") for e in edits) else "made this change"
+                return {"path": rel, "revision": current, "commit": None,
+                        "unchanged": f"already {did}" + (f" (by {', '.join(by[:3])})" if by else "")
+                                     + "; nothing to do"}
             text, merged = out.decode("utf-8"), True
         r = self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
         if merged:
@@ -1116,13 +1137,136 @@ class Store:
                 out, first, added = append_at(page, text, heading)
                 r = self._write_locked(who, rel, out, current,
                                        f"Append to {rel}" + (f" ({heading})" if heading else ""), review=review)
+                r["append_id"] = f"{r['commit']}:{first}-{first + len(added) - 1}"
                 if since is not None:
                     r.update(since)
-                    if since.get("added_since"):             # an exact repeat would match old twice: scope it
-                        r["remove_mine"] = {"old": "\n".join(added) + "\n", "new": "",
-                                            "lines": f"{first}-{first + len(added)}"}
+                    if since.get("added_since"):
+                        where = "section" if heading else "page"
+                        sim = similar_lines([x for x in added if x.strip()], since["added_since"])
+                        r["similar"] = sim
+                        if sim:
+                            r["remove_mine_if_duplicate"] = r["append_id"]
+                        r["check"] = (
+                            (f"the lines in added_since were added to this {where} before yours (after your "
+                             f"revision); `similar` lists those that share an identifier or most words with yours. "
+                             if sim else
+                             f"the lines in added_since were added to this {where} before yours (after your "
+                             f"revision); none shares an identifier or most words with yours, so do nothing unless "
+                             f"one clearly says the same. ")
+                            + f"Keep the earliest copy: only if one of them says what your line says, remove yours "
+                              f"with edit unappend='{r['append_id']}' (no revision needed). Never remove other "
+                              f"agents' lines, and never remove yours because of a line added after it: its author "
+                              f"removes theirs. Otherwise do nothing.")
                 return r
             return self._attempts(write)
+
+    def unappend(self, who: Identity, path: str, append_id: str, review: str | None = None) -> dict:
+        """Remove the lines an append added, wherever they now sit (git blame follows them), with no revision:
+        others' changes around them don't conflict. Already gone: nothing to do; changed by someone: refused."""
+        rel = self.rel(path)
+        self.require_write(rel)
+        m = re.fullmatch(r"\s*([0-9a-f]{7,40}):(\d+)-(\d+)\s*", append_id or "")
+        if not m or not 1 <= int(m[2]) <= int(m[3]):
+            raise StoreError("unappend takes the append_id an append returned, like 'a1b2c3d4e5f6:12-13'")
+        first, last = int(m[2]), int(m[3])
+        with self.lock:
+            def write():
+                commit = self._full(m[1])
+                added = self._appended(rel, commit)
+                content = [o for o in range(first, last + 1) if added.get(o, "").strip()]
+                if not content or any(o not in added for o in range(first, last + 1)):
+                    raise StoreError(f"{m[1]}:{first}-{last} is not lines an append added to {rel}: give the "
+                                     f"append_id that append returned for this page")
+                page, current = self.read_raw(rel)
+                rows = page.split("\n")
+                now = self._lines_now(rel, commit)
+                if any(o in now for o in content):       # a blank line it added goes only with its text
+                    drop = [n for o, n in now.items() if first <= o <= last]
+                    kept = sum(o in now for o in content)
+                else:
+                    try:
+                        drop = self._stand_ins(rel, commit, [added[o] for o in content], rows)
+                    except Unchanged as u:
+                        return {"path": rel, "revision": current, "commit": None, "removed": 0, "unchanged": str(u)}
+                    kept = len(drop)
+                gone = set(drop)
+                rows = [r for i, r in enumerate(rows, 1) if i not in gone]
+                r = self._write_locked(who, rel, "\n".join(rows), current,
+                                       f"Remove lines appended in {commit[:12]} from {rel}", review=review)
+                r["removed"] = len(drop)
+                if kept < len(content):
+                    r["note"] = (f"{len(content) - kept} of the appended lines were already removed or changed by "
+                                 f"others and were left as they are")
+                return r
+            return self._attempts(write)
+
+    def _appended(self, rel: str, commit: str) -> dict[int, str]:
+        """{line number in `commit`'s version: text} of the lines `commit`, an append to `rel`, added."""
+        subject = self.git("log", "-1", "--format=%s", commit).strip()
+        if not re.fullmatch(rf"Append to {re.escape(rel)}( \(.*\))?", subject):
+            return {}
+        parent = self.git("rev-parse", "-q", "--verify", f"{commit}~1", check=False).strip()
+        out = self.git("blame", "--porcelain", f"{parent}..{commit}" if parent else commit, "--", rel, check=False)
+        added, at = {}, None
+        for line in out.splitlines():
+            h = BLAME_HEADER.fullmatch(line)
+            if h:
+                at = int(h[2]) if h[1] == commit else None
+            elif line.startswith("\t") and at is not None:
+                added[at] = line[1:].rstrip("\r")
+        return added
+
+    def _lines_now(self, rel: str, commit: str) -> dict[int, int]:
+        """{line number in `commit`'s version: current line number} of its lines still there unchanged."""
+        parent = self.git("rev-parse", "-q", "--verify", f"{commit}~1", check=False).strip()
+        out = self.git("blame", "--porcelain", f"{parent}..HEAD" if parent else "HEAD", "--", rel, check=False)
+        return {int(h[2]): int(h[3]) for h in map(BLAME_HEADER.fullmatch, out.splitlines()) if h and h[1] == commit}
+
+    def _stand_ins(self, rel: str, commit: str, texts: list[str], rows: list[str], hops: int = 8) -> list[int]:
+        """The appended lines are gone by blame. Git can't tell identical lines apart: when another append's
+        unappend removed one of several identical lines, the diff may record a different copy as removed, so
+        that unappend's own line stands in for this one. Follow such unappends and return the stand-ins'
+        current line numbers; if the lines were really removed, say so; if changed, refuse."""
+        cur, first = commit, None
+        for _ in range(hops):
+            added = self._appended(rel, cur)
+            line = next((o for o, t in sorted(added.items()) if t.strip()), None)
+            if line is None:
+                break
+            rev = self.git("blame", "--reverse", "--porcelain", "-L", f"{line},{line}", f"{cur}..HEAD", "--", rel,
+                           check=False)
+            h = next(filter(None, map(BLAME_HEADER.fullmatch, rev.splitlines())), None)
+            later = self.git("rev-list", "--reverse", "--ancestry-path", f"{h[1]}..HEAD", "--", rel,
+                             check=False).split() if h else []
+            if not later:
+                break
+            gone_in, at = later[0], int(h[2])
+            author = self.git("log", "-1", "--format=%an", gone_in).strip()
+            for d in map(re.compile(r"@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@").match,
+                         self.git("diff", "-U0", h[1], gone_in, "--", rel, check=False).splitlines()):
+                if d and int(d[1]) <= at < int(d[1]) + int(d[2] or 1) and int(d[3] or 1) > 0:
+                    raise StoreError(f"your appended line was changed by {author} (commit {gone_in[:12]}), so it "
+                                     f"wasn't removed. Read {rel}; if it should still go, edit it.")
+            first = first or (author, gone_in)
+            s = re.fullmatch(r"Remove lines appended in ([0-9a-f]{12}) from .*",
+                             self.git("log", "-1", "--format=%s", gone_in).strip())
+            other = self._full(s[1]) if s else None
+            if not other or other == cur:                # removed for real (by its own unappend, or an edit)
+                break
+            now = self._lines_now(rel, other)
+            want = collections.Counter(texts)
+            stand = []
+            for n in sorted(now.values()):
+                t = rows[n - 1].rstrip("\r")
+                if want[t] > 0:
+                    want[t] -= 1
+                    stand.append(n)
+            if stand:
+                return stand
+            cur = other
+        if first:
+            raise Unchanged(f"already removed by {first[0]} (commit {first[1][:12]}); nothing to do")
+        raise StoreError(f"the lines {commit[:12]} appended to {rel} can't be found; read the page")
 
     ADDED_SINCE_MAX = 20
 
@@ -1153,11 +1297,6 @@ class Store:
         r: dict = {"added_since": added[-self.ADDED_SINCE_MAX:]}        # the latest: nearest to your line
         if len(added) > self.ADDED_SINCE_MAX:
             r["added_since_more"] = len(added) - self.ADDED_SINCE_MAX
-        if added:
-            r["check"] = ("the lines in added_since were added to this " + ("section" if heading else "page") +
-                          " after your revision (by others, or by your own earlier writes). If one already says what "
-                          "your line says, remove yours: edit with edits=[remove_mine] and the revision this result "
-                          "returns.")
         return r
 
     def history(self, path: str | None = None, author: str | None = None, session: str | None = None,
@@ -1283,6 +1422,40 @@ def apply_edits(text: str, edits: list[dict]) -> str:
             raise StoreError((f"edit {i + 1} of {len(edits)}: " if len(edits) > 1 else "") + str(err)
                              + (" Nothing was saved." if len(edits) > 1 else "")) from None
     return text
+
+
+BLAME_HEADER = re.compile(r"([0-9a-f]{40}) (\d+) (\d+)(?: \d+)?")   # git blame --porcelain: commit orig final
+ID_TOKEN = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]{3,}")   # letters and digits
+LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)|(https?://[^\s)>\]|]+)")
+WORD = re.compile(r"[a-z0-9]+")
+STOPWORDS = frozenset("the and for with from that this are was were not but has have its into per via use one "
+                      "all any can our out see new now".split())
+
+
+def similar_lines(mine: list[str], others: list[str]) -> list[str]:
+    """The lines of `others` that may say what a line of `mine` says: they share an identifier-like token
+    (letters and digits, e.g. ABC0012345) or a link target, the same words, or most of its words. A hint for
+    the agent, which judges; a different wording with none of these is missed."""
+    def ids(line: str) -> set[str]:
+        return {t.lower() for t in ID_TOKEN.findall(line)} | {(a or b).rstrip("/").lower()
+                                                               for a, b in LINK_TARGET.findall(line)}
+
+    def words(line: str) -> set[str]:
+        return {w for w in WORD.findall(line.lower()) if len(w) > 2 and w not in STOPWORDS}
+    out = []
+    for o in others:
+        oi, ow = ids(o), words(o)
+        for m in mine:
+            mi, mw = ids(m), words(m)
+            if mi & oi:
+                out.append(o)
+                break
+            if mi and oi:                                # both name an item, and not the same one
+                continue
+            if (mw and mw == ow) or (len(mw) >= 2 and len(mw & ow) >= max(2, 0.6 * len(mw))):
+                out.append(o)
+                break
+    return out
 
 
 def lines_added(old: list[str], new: list[str]) -> list[str]:

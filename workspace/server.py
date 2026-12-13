@@ -83,8 +83,10 @@ servers may be connected too, each with its own stores: search the one whose sto
   revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If others changed
   other parts of the page since, your edit is merged; if they changed the same text, re-read and redo. To add
   lines to a log, list or table, use `edit` with append='<lines>' (heading= for the end of a section) and the
-  revision you read, not old/new: it never conflicts. If the result lists `added_since` (lines others added
-  since you read) and one already says what yours says, remove yours: edit with edits=[<its remove_mine>]. `create` adds a file. Never write secret values; name where a secret lives instead.
+  revision you read, not old/new: it never conflicts. `added_since` in the result lists lines added before
+  yours since you read. Keep the earliest copy: only if one of those says what yours says, remove yours with
+  `edit` unappend='<its append_id>' (no revision). Never remove other agents' lines, or yours because of a line
+  added after it. `create` adds a file. Never write secret values; name where a secret lives instead.
 - Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
   `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
   nothing until they merge it. Give the user the link it returns.
@@ -760,7 +762,15 @@ class Service:
         return self.index.listing(store, prefix)
 
     def t_edit(self, who, store, path, old=None, new=None, revision="", heading=None, lines=None, edits=None,
-               propose=False, url=None, review=None, append=None):
+               propose=False, url=None, review=None, append=None, unappend=None):
+        if unappend is not None:
+            if url:
+                store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
+            if old is not None or new is not None or edits or lines or heading or append is not None or propose:
+                raise StoreError("unappend removes the lines one append added; give it with store and path only")
+            s = self.store(store)
+            r = {"store": s.name, **self.written(s, lambda: s.unappend(who, path, unappend, review))}
+            return self.with_rules(who, [s.name], r)
         if append is not None:
             if url:
                 store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
@@ -989,7 +999,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
              run: str | None = None, old_string: str | None = None, new_string: str | None = None,
              old_text: str | None = None, new_text: str | None = None, propose: bool = False,
              url: str | None = None, ref: str | None = None, review: str | None = None,
-             append: str | None = None) -> dict:
+             append: str | None = None, unappend: str | None = None) -> dict:
         """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
         give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
         read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
@@ -999,7 +1009,9 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         lines at the end of the page, or of the section under `heading`, never refused for a conflict (logs,
         lists, table rows; they continue the list or table; start with a blank line only for a new paragraph of
         prose). Give append the revision you read: the result's `added_since` lists lines others added to that
-        section in between; if one says what your line says, remove yours with edits=[remove_mine]. `run`: your
+        section before yours (`similar`: those sharing an identifier or most words with yours). Keep the earliest
+        copy: only if one says what yours says, remove yours with unappend='<append_id>' (the result's), which
+        needs no revision and never conflicts; never remove others' lines. `run`: your
         task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's
@@ -1008,7 +1020,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         ask a person to look at this run's changes (listed by `reviews`, with a link)."""
         return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
                         _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
-                        review, append, label=run, store=store, path=path)
+                        review, append, unappend, label=run, store=store, path=path)
 
     @mcp.tool()
     def create(ctx: Context, store: str, path: str | None = None, content: str | None = None, run: str | None = None,

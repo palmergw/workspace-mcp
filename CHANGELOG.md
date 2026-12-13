@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- **`edit` with `unappend=<append_id>` removes exactly what one append added**, wherever those lines now sit
+  (`git blame` follows them), with no revision. Removing an appended line with old/new was refused in 16 of 26
+  tries with agents racing: 12 for touching lines others had added or removed next to it, the rest for a missing
+  or mistyped revision or a line already gone. Already gone: it succeeds with "already removed by X". Changed by
+  someone since: refused. Every append result carries its `append_id` (`commit:first-last`). Identical copies
+  are handled: git can't tell identical lines apart, so when another agent's unappend is recorded as removing
+  your copy, theirs stands in for yours and is removed instead (tested with 4 identical rows, either order).
+  An append's leading blank line goes only with its text, and only append commits are accepted.
+- **One rule for duplicates: keep the earliest copy.** With 4 agents filing one item, three removed their own
+  copies, including the first, and the item had no row for 13 s; agents also removed others' lines. The
+  instructions and `check` now say: remove yours only if a line added before it says the same (`added_since`
+  lists exactly those); never remove other agents' lines, or yours because of a line added after it. `check` ends
+  with "Otherwise do nothing".
+- **`similar` and `remove_mine_if_duplicate` replace `remove_mine`.** A smaller model removed its own unique row
+  because `remove_mine` read as an instruction. `similar` lists the lines in `added_since` that share an
+  identifier-like token with yours (letters and digits, such as ABC0012345), a link target, the same words or
+  most of its words; `remove_mine_if_duplicate` (the `append_id`) is offered only when `similar` isn't empty.
+- **Clearer refusals.** A revision that isn't a version of the page says so (malformed, or not among its last
+  500 versions) instead of "changed since you read it"; old text that isn't in the version named says that. An
+  edit others already made (a line someone already removed) succeeds with "already removed (by X); nothing to
+  do" instead of failing with "no change".
+
 ## 2.6.0 (2026-12-12)
 
 - **`append` takes the revision the agent read, and lists what others added since.** With no revision to check,

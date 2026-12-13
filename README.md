@@ -34,7 +34,7 @@ volume is only a cache that git can rebuild.
 | `search` | Ranked keyword search with one hit per page. Pages that contain every query word rank first, rare words weigh most, and each hit says which query words it `matched` and which it is `missing`. Filters by store, folder, frontmatter fields (a value, a list, a date range), change date and `links_to` (backlinks, from relative links and `[[wikilinks]]`). With filters and no words, it looks a page up by a field such as an ID or alias |
 | `read` | A whole page, one section (`heading=`) or lines (`lines='40-80'`), with a `revision` |
 | `list` | Files under a folder, with titles, sizes and dates |
-| `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit; `append=` adds lines at the end of a page or section and never conflicts (a revision is optional: given one, it lists what others added since) |
+| `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit; `append=` adds lines at the end of a page or section and never conflicts (a revision is optional: given one, it lists what others added since); `unappend=` removes what one append added, with no revision |
 | `create`, `delete` | Adds or removes a page; `create` with `files=[...]` adds up to 500 pages in one commit |
 | `history` | Recent commits by page, author or run |
 | `revert` | Undoes commits or a whole run as one new commit |
@@ -45,8 +45,9 @@ volume is only a cache that git can rebuild.
 - **Conflicts:** an edit made against an out-of-date revision is merged with the changes made since (a three-way
   merge), and refused only when they changed the same lines or lines next to them (two entries added at the
   same spot included); then the agent re-reads and redoes it. To add to a log or table, `append=` never
-  conflicts; given the revision the agent read, it lists the lines others added there since (`added_since`), so
-  the agent can remove its line if it repeats one. An agent's own back-to-back edits to one page are allowed.
+  conflicts; given the revision the agent read, it lists the lines others added there before it (`added_since`).
+  If one repeats the agent's line, the agent keeps that earliest copy and removes its own with `unappend=`, which
+  follows the line wherever it now sits (git blame) and never conflicts. An agent's own back-to-back edits to one page are allowed.
 - **Proposals:** protected pages (the handbook, the rules) can't be edited directly. Sending the same `edit`,
   `create` or `delete` with `propose=true` puts the change on a `propose/<run>` branch and opens a pull request
   for the store's owners. Without a GitHub App, it returns the link that opens one. All proposals in one run
