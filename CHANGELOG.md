@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.8.0 (2026-12-13)
 
 - **Log lines are never offered as duplicates.** "- 2026-12-12 A3 filed ITEM-2" and "… A4 filed ITEM-2" record
   two events, but `similar` matched them on the shared item id (and on their words, since "A3" and "A4" were
