@@ -943,6 +943,24 @@ class Store:
             return self._attempts(lambda: self._write_locked(who, rel, text, expected, message, must_not_exist,
                                                              review))
 
+    def delete(self, who: Identity, path: str, expected: str, message: str, remove_others: bool = False) -> dict:
+        """Delete a page; refused if it holds lines other authors appended in the last few minutes (unless
+        remove_others)."""
+        rel = self.rel(path)
+        self.require_write(rel)
+        with self.lock:
+            def write():
+                if not remove_others:
+                    page, current = self.read_raw(rel)
+                    theirs = self.others_fresh_appends_removed(rel, who, page, "") if current == expected else []
+                    if theirs:
+                        raise StoreError(f"{rel} holds lines other agents just appended: {'; '.join(theirs[:5])}. "
+                                         f"Deleting the page removes them; never remove other agents' lines. A "
+                                         f"person deleting it on purpose can send the same delete with "
+                                         f"remove_others=true.")
+                return self._write_locked(who, rel, None, expected, message)
+            return self._attempts(write)
+
     def create_many(self, who: Identity, files: list[dict], review: str | None = None) -> dict:
         """Create many pages as one commit and one push (an import). A page that can't be created (bad or
         protected path, already there, looks like a secret, named twice) is listed in `refused` with the reason;
@@ -1131,15 +1149,32 @@ class Store:
                            "on top of their changes. Read the page again before relying on the rest of it.")
         return r
 
+    def is_log(self, rel: str, page: str) -> bool:
+        """A page whose lines are entries, each its own event: frontmatter `type: log`, a `*-log.md` page, or a
+        page store.yaml `logs` names (globs). Decided by the page, never by how a line looks: a dated index row
+        is not a log entry."""
+        if str(parse_frontmatter(page).get("type", "")).strip().lower() == "log" or rel.endswith("-log.md"):
+            return True
+        logs = self.manifest().get("logs")
+        return any(fnmatch.fnmatch(rel, str(g)) for g in (logs if isinstance(logs, list) else []))
+
     FRESH_APPEND_SECONDS = 600
 
     def others_fresh_appends_removed(self, rel: str, who: Identity, before: str, after: str) -> list[str]:
-        """Lines that going from `before` (the page at HEAD) to `after` deletes and that another author
+        """Lines that going from `before` (the page at HEAD) to `after` removes (deletes, merges into fewer
+        lines, or replaces with something unlike it; changing one in place is fine) and that another author
         appended in the last FRESH_APPEND_SECONDS, as 'line (by X, N s ago)'. Such a line's author removes it
         if it's a duplicate (keep the earliest copy); an agent tidying others' fresh lines races them."""
         b, a = before.split("\n"), after.split("\n")
-        deleted = [i + 1 for op, i1, i2, _, _ in difflib.SequenceMatcher(None, b, a).get_opcodes()
-                   if op == "delete" for i in range(i1, i2) if b[i].strip()]
+        deleted = []
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b, a).get_opcodes():
+            if op == "delete":
+                deleted += [i + 1 for i in range(i1, i2) if b[i].strip()]
+            elif op == "replace":                        # merged into fewer lines, or replaced by something else
+                shrink = i2 - i1 > j2 - j1
+                deleted += [i + 1 for i in range(i1, i2) if b[i].strip() and (shrink or not (
+                    similar_lines([b[i]], a[j1:j2]) or any(difflib.SequenceMatcher(None, b[i], x).ratio() >= 0.5
+                                                           for x in a[j1:j2])))]
         if not deleted:
             return []
         now = int(time.time())
@@ -1189,14 +1224,13 @@ class Store:
                 if since is not None:
                     r.update(since)
                     mine = [x for x in added if x.strip()]
-                    log = (str(parse_frontmatter(page).get("type", "")).lower() == "log" or rel.endswith("-log.md")
-                           or all(LOG_LINE.match(x) for x in mine))
+                    log = self.is_log(rel, page)
                     if since.get("added_since") and log:
                         r["check"] = ("this is a log: each line is its own entry, never a duplicate of another, "
                                       "even when it names the same item. Never remove yours. Do nothing.")
                     elif since.get("added_since"):
                         where = "section" if heading else "page"
-                        sim = similar_lines([x for x in added if x.strip()], since["added_since"])
+                        sim = similar_lines(mine, since["added_since"])
                         r["similar"] = sim
                         if sim:
                             r["remove_mine_if_duplicate"] = r["append_id"]
@@ -1492,8 +1526,8 @@ BLAME_HEADER = re.compile(r"([0-9a-f]{40}) (\d+) (\d+)(?: \d+)?")   # git blame 
 ID_TOKEN = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]{3,}")   # letters and digits
 LINK_TARGET = re.compile(r"\]\(([^)\s]+)\)|(https?://[^\s)>\]|]+)")
 WORD = re.compile(r"[a-z0-9]+")
-SHORT_ID = re.compile(r"(?<![\w/.])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9][\w-]+")
-LOG_LINE = re.compile(r"\s*(?:[-*+]\s+|\d+[.)]\s+|\|\s*)?[\[(*`]*\d{4}-\d{2}-\d{2}")  # starts with a date
+DATED_ACTOR = re.compile(r"\s*(?:[-*+]\s+|\d+[.)]\s+)?[\[(*`]*\d{4}-\d{2}-\d{2}(?:[ T][\d:]+)?[\])*`]*"
+                         r"[\s:,-]+[*`]*([A-Za-z0-9][\w.-]*)")   # a dated bullet's first word: its actor (not tables)
 STOPWORDS = frozenset("the and for with from that this are was were not but has have its into per via use one "
                       "all any can our out see new now".split())
 
@@ -1508,14 +1542,15 @@ def similar_lines(mine: list[str], others: list[str]) -> list[str]:
 
     def words(line: str) -> set[str]:
         return {w for w in WORD.findall(line.lower()) if len(w) > 2 and w not in STOPWORDS}
-    def tags(line: str) -> set[str]:                     # A3, ITEM-2: short ones too
-        return {t.lower() for t in SHORT_ID.findall(line)}
+    def actor(line: str) -> str | None:                  # '- 2026-12-12 A3 filed ITEM-2' -> 'a3'
+        a = DATED_ACTOR.match(line)
+        return a[1].lower() if a else None
     out = []
     for o in others:
-        oi, ow, ot = ids(o), words(o), tags(o)
+        oi, ow, oa = ids(o), words(o), actor(o)
         for m in mine:
-            mi, mw, mt = ids(m), words(m), tags(m)
-            if (mt - ot) and (ot - mt):                  # each names something the other doesn't (A3 vs A4)
+            mi, mw, ma = ids(m), words(m), actor(m)
+            if ma and oa and ma != oa:                   # two dated entries by different actors: two events
                 continue
             if mi & oi:
                 out.append(o)

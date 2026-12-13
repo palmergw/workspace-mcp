@@ -415,6 +415,12 @@ def test_similar_lines_hint():
     assert similar_lines(["- unique row about printers"], ["- the backup job ran", "- 2026-12-13 done"]) == []
     assert similar_lines(["- Same"], ["- same", "- other"]) == ["- same"]
     assert similar_lines(["- 2026-12-12 A4 filed ITEM-2"], ["- 2026-12-12 A3 filed ITEM-2"]) == []     # two events
+    for a, b in (("- X stalls when the token rotates (ITEM-2, x509 renewal).",                       # round 14
+                  "- X stalls when the token rotates (ITEM-2, see R273)."),
+                 ("- X stalls when the token rotates (ITEM-1, by A1).", "- X stalls when the token rotates (ITEM-1, by A2)."),
+                 ("| 2026-12-12 | ITEM-2 | Summary |", "| 2026-12-13 | ITEM-2 | Other words |")):
+        assert similar_lines([a], [b]) == [b], (a, b)
+    assert similar_lines(["| 2026-12-12 | ITEM-2 | Summary |"], ["| 2026-12-12 | ITEM-3 | Summary |"]) == []
     assert similar_lines(["| ABC0012345 | filed by 2 |"], ["| ABC0012345 | filed by 1 |"]) == \
         ["| ABC0012345 | filed by 1 |"]
     assert similar_lines(["| ABC0000007 | open | platform team | 2026-12-13 |"],          # other item, same words
@@ -422,18 +428,39 @@ def test_similar_lines_hint():
 
 
 def test_log_lines_are_never_offered_as_duplicates(env):
-    """Round 13: log lines naming the same item are separate events; `similar` sent agents to unappend them."""
+    """Round 13: log lines naming the same item are separate events; `similar` sent agents to unappend them.
+    Round 14: a log is decided by the page (type, name, store.yaml `logs`), never by a line starting with a date."""
     svc, ws = env["svc"], env["ws"]
+    push_owner_change(env, {"store.yaml": WS_YAML + "logs: ['notes/journal/*']\n"})
     for path, page, line in (
             ("notes/events.md", "---\ntype: log\n---\n# Events\n\n- start\n", "- {a} filed ITEM-2"),
             ("notes/board-log.md", "# Board log\n\n- start\n", "- {a} filed ITEM-2"),
-            ("notes/mixed.md", "# Mixed\n\n## Log\n\n- start\n", "- 2026-12-12 {a} filed ITEM-2")):
+            ("notes/journal/dec.md", "# December\n\n- start\n", "- {a} filed ITEM-2")):
         svc.t_create(OWNER, "ws", path, page)
         r0 = rev(ws, path)
         svc.t_edit(Identity("agent-3", "pytest"), "ws", path, append=line.format(a="A3"), revision=r0)
         r = svc.t_edit(Identity("agent-4", "pytest"), "ws", path, append=line.format(a="A3"), revision=r0)
         assert r["added_since"] and "similar" not in r and "remove_mine_if_duplicate" not in r, (path, r)
         assert r["check"].startswith("this is a log: each line is its own entry") and "Never remove yours" in r["check"]
+
+
+def test_dated_rows_and_bullets_on_other_pages_are_not_log_lines(env):
+    """Round 14: an index whose table starts with a Date column, and dated bullets on a concept page, got the log
+    check, so a second filer's duplicate row was kept."""
+    svc, ws = env["svc"], env["ws"]
+    for path, page, a, b in (
+            ("notes/index.md", "---\ntype: index\n---\n# Index\n\n| Date | Item | Summary | Page |\n|---|---|---|---|\n",
+             "| 2026-12-12 | ITEM-2 | Token stall | [page](items/item-2.md) |",
+             "| 2026-12-13 | ITEM-2 | Stalls on token rotation | [page](items/item-2.md) |"),
+            ("notes/concept.md", "# Concept\n\n## Gotchas\n\n- start\n",
+             "- 2026-12-12 X stalls when the token rotates (ITEM-2).",
+             "- 2026-12-12 X stalls when the token rotates (ITEM-2, see R273).")):
+        svc.t_create(OWNER, "ws", path, page)
+        r0 = rev(ws, path)
+        svc.t_edit(Identity("agent-3", "pytest"), "ws", path, append=a, revision=r0)
+        r = svc.t_edit(Identity("agent-4", "pytest"), "ws", path, append=b, revision=r0)
+        assert r["similar"] == [a] and r["remove_mine_if_duplicate"] == r["append_id"], (path, r)
+        assert not r["check"].startswith("this is a log"), r["check"]
 
 
 def test_deleting_lines_others_just_appended_is_refused(env, monkeypatch):
@@ -451,10 +478,25 @@ def test_deleting_lines_others_just_appended_is_refused(env, monkeypatch):
     svc.t_edit(AGENT, "ws", "notes/rows.md", "- old\n", "", r["revision"])                      # not appended
     svc.t_edit(a2, "ws", "notes/rows.md", append="- again")
     svc.t_edit(OWNER, "ws", "notes/rows.md", "- again\n", "", rev(ws, "notes/rows.md"), remove_others=True)
+    svc.t_edit(a2, "ws", "notes/rows.md", append="- ITEM-7 theirs")                           # round 14: merging
+    svc.t_edit(AGENT, "ws", "notes/rows.md", append="- ITEM-7 mine")                          # theirs into yours
+    with pytest.raises(StoreError, match=r"'- ITEM-7 theirs' \(by agent-2"):
+        svc.t_edit(AGENT, "ws", "notes/rows.md", "- ITEM-7 theirs\n- ITEM-7 mine", "- ITEM-7 theirs and mine",
+                   rev(ws, "notes/rows.md"))
+    with pytest.raises(StoreError, match=r"'- ITEM-7 theirs' \(by agent-2"):                 # or replacing it
+        svc.t_edit(AGENT, "ws", "notes/rows.md", "- ITEM-7 theirs", "- something else entirely",
+                   rev(ws, "notes/rows.md"))
+    svc.t_edit(AGENT, "ws", "notes/rows.md", "- ITEM-7 theirs", "- ITEM-7 theirs, confirmed",   # changing: fine
+               rev(ws, "notes/rows.md"))
+    svc.t_create(OWNER, "ws", "notes/shared.md", "# Shared\n\n- a\n")                       # deleting the page
+    svc.t_edit(a2, "ws", "notes/shared.md", append="- fresh")
+    with pytest.raises(StoreError, match=r"holds lines other agents just appended: '- fresh' \(by agent-2"):
+        svc.t_delete(AGENT, "ws", "notes/shared.md", rev(ws, "notes/shared.md"))
+    svc.t_delete(OWNER, "ws", "notes/shared.md", rev(ws, "notes/shared.md"), remove_others=True)
     svc.t_edit(a2, "ws", "notes/rows.md", append="- later")
     monkeypatch.setattr(type(ws), "FRESH_APPEND_SECONDS", 0)                                  # older than the window
     svc.t_edit(AGENT, "ws", "notes/rows.md", "- later\n", "", rev(ws, "notes/rows.md"))
-    assert ws.read_raw("notes/rows.md")[0] == "# Rows\n\n- theirs (checked)\n"
+    assert ws.read_raw("notes/rows.md")[0] == "# Rows\n\n- theirs (checked)\n- ITEM-7 theirs, confirmed\n- ITEM-7 mine\n"
 
 
 def test_a_write_without_a_path_is_refused_clearly(env):

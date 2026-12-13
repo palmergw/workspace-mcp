@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **A log is decided by the page, not by a line starting with a date** (a 2.8.0 regression). An index whose table
+  starts with a Date column got "this is a log ... Do nothing" on every row (20 of 20), so a second filer's
+  duplicate row was kept; dated bullets on a concept page too. A page is a log if its frontmatter says
+  `type: log`, it is a `*-log.md` page, or store.yaml `logs` (globs) names it.
+- **`similar` matches shared identifiers again.** 2.8.0 dropped any pair where each line named something the
+  other didn't, which hid real duplicates ("(ITEM-2, x509 renewal)" vs "(ITEM-2, see R273)"; "by A1" vs "by
+  A2"). Now only two dated bullets whose first word (the actor: "2026-12-12 A3 filed …" vs "… A4 filed …")
+  differs are kept apart; table rows never are.
+- **The fresh-append guard covers merges and page deletes.** Replacing another author's fresh line with fewer
+  lines (merging it into yours), or with something unlike it, counts as removing it; changing it in place still
+  doesn't. `delete` of a page holding other authors' lines from the last 10 minutes is refused the same way, and
+  takes `remove_others=true`.
+
 ## 2.8.0 (2026-12-13)
 
 - **Log lines are never offered as duplicates.** "- 2026-12-12 A3 filed ITEM-2" and "… A4 filed ITEM-2" record

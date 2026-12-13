@@ -107,6 +107,8 @@ conventions: handbook/start-here.md      # its '## Must' section is served to ag
 rules: handbook/operating-rules.md       # same
 protected: [handbook/]           # folders (end in /) and pages that change only by pull request
 page_budget_kb: 20               # writes past it return a warning
+logs: ['journal/*']              # pages whose lines are entries (also: frontmatter type: log, *-log.md);
+                                 # appends there are never offered as duplicates
 instructions: full               # full | summary (default: full if searched by default)
 secret_scan:                     # false turns the scan off; true (the default) runs the built-in rules
   patterns: ['\bACME-[0-9]{8}\b']   # the store's own extra regexes, on top of the built-in ones

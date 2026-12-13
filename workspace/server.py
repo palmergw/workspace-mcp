@@ -845,11 +845,11 @@ class Service:
                                             review=review))
         return self.with_rules(who, [s.name], r)
 
-    def t_delete(self, who, store, path, revision, propose=False):
+    def t_delete(self, who, store, path, revision, propose=False, remove_others=False):
         s = self.store(store)
         if propose:
             return s.propose(who, path, lambda _: None, revision, f"Delete {path}")
-        r = self.written(s, lambda: s.write(who, path, None, revision, f"Delete {path}"))
+        r = self.written(s, lambda: s.delete(who, path, revision, f"Delete {path}", bool(remove_others)))
         return r
 
     def t_reviews(self, who, store, done=None):
@@ -1042,11 +1042,12 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
 
     @mcp.tool()
     def delete(ctx: Context, store: str, path: str, revision: str, run: str | None = None,
-               propose: bool = False) -> dict:
+               propose: bool = False, remove_others: bool = False) -> dict:
         """Delete a file you have read (revision from read). It stays in history and can be reverted.
-        propose=true: open a pull request instead."""
-        return run_tool(ctx, "delete", svc.t_delete, store, path, revision, propose, label=run, store=store,
-                        path=path)
+        propose=true: open a pull request instead. Refused while the page holds lines another author appended
+        in the last 10 minutes; remove_others=true is for a person deleting it on purpose."""
+        return run_tool(ctx, "delete", svc.t_delete, store, path, revision, propose, remove_others, label=run,
+                        store=store, path=path)
 
     @mcp.tool()
     def reviews(ctx: Context, store: str, done: str | None = None) -> dict:
