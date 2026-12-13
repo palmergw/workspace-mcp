@@ -115,7 +115,7 @@ secret_scan:                     # false turns the scan off; true (the default) 
 search:
   default: true                  # searched when the caller names no stores
   exclude: ['bench/*']           # never indexed (still readable)
-  demote: {paths: ['*-log.md'], where: {status: [retired]}}   # listed after every other hit
+  demote: {paths: ['*-log.md'], where: {status: [retired, archived]}}   # listed after every other hit
   meta_fields: [tags, aliases, owner, system]                 # frontmatter fields matched by search
 ```
 

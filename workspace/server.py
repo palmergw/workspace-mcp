@@ -69,7 +69,8 @@ VERSION = __version__
 BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
 Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
 read-only), protected folders, size class, purpose, and where its conventions and rules live. Other knowledge
-servers may be connected too, each with its own stores: search the one whose stores cover the topic.
+servers may be connected too, each with its own stores: search the one whose stores cover the topic. Tools take
+`store=`; a server with one store uses it when you leave store out.
 - Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too; pages with every word first,
   and each hit lists the words it `matched` and is `missing`). One hit per page. Narrow with
   `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
@@ -325,13 +326,20 @@ class Service:
                         self.recent[key] = (rid, now)
                     return rid
 
-    def store(self, name: str) -> Store:
-        s = self.stores.get(name)
+    def store(self, name: str | None) -> Store:
+        """A store by name. With none given, the one store this instance serves; with several, the caller is
+        told to choose."""
+        if not name and len(self.stores) == 1:
+            name = next(iter(self.stores))
+        s = self.stores.get(name) if name else None
         if not s:
             if not self.first_sync_done:
                 raise StoreError(f"no store {name!r} yet: the service is starting and still loading its stores; "
                                  f"retry in 10 s")
-            raise StoreError(f"no store {name!r}; stores: {sorted(self.stores)}")
+            names = ", ".join(sorted(self.stores)) or "none"
+            if not name:
+                raise StoreError(f"give store= (one of: {names})")
+            raise StoreError(f"no store {name!r}: give store= one of: {names}")
         if not self.ready(s):
             raise StoreError(self.not_ready(s))
         return s
@@ -721,8 +729,9 @@ class Service:
 
     def _link_args(self, link, store, path, heading, lines):
         if not link:
-            if not (store and path):
+            if not path:
                 raise StoreError("give store and path, or url= (a link to the page, or store:path#Heading)")
+            store = self.store(store).name                      # the only store, or say which to give
             return store, path, heading, lines, None
         r = self.resolve_link(link)
         if (store and store != r["store"]) or (path and path != r["path"]):
@@ -771,6 +780,11 @@ class Service:
                 store, path, heading, lines, _ = self._link_args(url, store, path, heading, lines)
             if old is not None or new is not None or edits or lines or heading or append is not None or propose:
                 raise StoreError("unappend removes the lines one append added; give it with store and path only")
+            if not store and len(self.stores) > 1:       # the append's commit says which store it went to
+                c = re.match(r"\s*([0-9a-f]{7,40}):", unappend or "")
+                found = [n for n, x in self.stores.items() if c and self.ready(x) and x.git(
+                    "rev-parse", "--verify", "-q", f"{c[1]}^{{commit}}", check=False).strip()]
+                store = found[0] if len(found) == 1 else None
             s = self.store(store)
             r = {"store": s.name, **self.written(s, lambda: s.unappend(who, path, unappend, review))}
             return self.with_rules(who, [s.name], r)
@@ -992,7 +1006,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, url or ref, store=store, path=path)
 
     @mcp.tool(name="list")
-    def list_files(ctx: Context, store: str, prefix: str = "") -> dict:
+    def list_files(ctx: Context, store: str | None = None, prefix: str = "") -> dict:
         """List files in a store (optionally under a path prefix): path, title, bytes, date last changed."""
         return run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None, key="files")
 
@@ -1029,7 +1043,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         review, append, unappend, remove_others, label=run, store=store, path=path)
 
     @mcp.tool()
-    def create(ctx: Context, store: str, path: str | None = None, content: str | None = None, run: str | None = None,
+    def create(ctx: Context, store: str | None = None, path: str | None = None, content: str | None = None, run: str | None = None,
                propose: bool = False, review: str | None = None, files: list[NewPage] | None = None) -> dict:
         """Create a new .md file (refused if it exists). Start with frontmatter (title, type, status, verified)
         and a '## Status' section if it tracks something that changes. `run`: your task's run ID (or a label on
@@ -1041,7 +1055,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         store=store, path=path)
 
     @mcp.tool()
-    def delete(ctx: Context, store: str, path: str, revision: str, run: str | None = None,
+    def delete(ctx: Context, path: str, revision: str, store: str | None = None, run: str | None = None,
                propose: bool = False, remove_others: bool = False) -> dict:
         """Delete a file you have read (revision from read). It stays in history and can be reverted.
         propose=true: open a pull request instead. Refused while the page holds lines another author appended
@@ -1050,14 +1064,14 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         store=store, path=path)
 
     @mcp.tool()
-    def reviews(ctx: Context, store: str, done: str | None = None) -> dict:
+    def reviews(ctx: Context, store: str | None = None, done: str | None = None) -> dict:
         """What people are asked to look at in a store: open review requests (writes made with review=), each
         with who asked, what to check, the pages and a link to the changes; and open proposals (propose/*
         branches) with their pull request links. done='<key>': mark that request reviewed (recorded as you)."""
         return run_tool(ctx, "reviews", svc.t_reviews, store, done, store=store)
 
     @mcp.tool()
-    def history(ctx: Context, store: str, path: str | None = None, author: str | None = None,
+    def history(ctx: Context, store: str | None = None, path: str | None = None, author: str | None = None,
                 run: str | None = None, session: str | None = None, limit: int = 20) -> dict:
         """Recent commits, newest first: who, which client, when, summary, run ID, session (older clients only).
         Filter by path, author, run (an ID, or a label to see every run ID issued from it) or session."""
@@ -1065,7 +1079,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
                         path=path, key="commits")
 
     @mcp.tool()
-    def revert(ctx: Context, store: str, commits: list[str] | None = None, run: str | None = None,
+    def revert(ctx: Context, store: str | None = None, commits: list[str] | None = None, run: str | None = None,
                commit: str | None = None, since: str | None = None, session: str | None = None) -> dict:
         """Undo work as one new commit. Give exactly one of: `commits` (e.g. the ones your writes returned);
         `run` (every commit of that run ID); `commit` (one); `since` (that commit and every later one by the

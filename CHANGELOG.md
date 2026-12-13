@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **A call without `store` uses the instance's only store, or says which to give.** `edit unappend=<id>` (and
+  a path with no store) returned "no store None; stores: ['team']". Every tool now takes `store` as optional:
+  with one store served it is used; with several, the error is "give store= (one of: …)", and a misspelled
+  name gets "no store 'x': give store= one of: …". `unappend` without a store finds the store that holds the
+  append's commit.
+- **A log's archive stays demoted in search.** The size warning on a log page now names the archive
+  `<page>-to-YYYY-MM-log.md`, which still matches `*-log.md`, so a store that demotes logs demotes their
+  archives too (and treats them as logs). The store.yaml example demotes `status: [retired, archived]`.
+
 ## 2.8.3 (2026-12-13)
 
 - **The size warning on a log page no longer says to move its logs to a `-log-log.md` page.** A log over the

@@ -1020,7 +1020,7 @@ def test_size_budget_warning(env):
     assert "warning" not in svc.t_create(AGENT, "ws", "notes/small.md", "# Small\n")
     r = svc.t_create(AGENT, "ws", "notes/big-log.md", "# Big log\n\n" + "- 2026-12-12 an entry\n" * 80)
     month = time.strftime("%Y-%m")                       # a log is never told to move its logs to a -log-log page
-    assert f"move its oldest entries to notes/big-log-to-{month}.md (frontmatter type: log" in r["warning"]
+    assert f"move its oldest entries to notes/big-to-{month}-log.md (frontmatter type: log" in r["warning"]
     assert "log-log" not in r["warning"]
 
 
@@ -2664,3 +2664,21 @@ def test_changed_in_place():
     assert changed_in_place("| a | Fifth row text |", "| a | Fifth row text, done |")
     assert changed_in_place("- para", "- para (edited)") and not changed_in_place("- para", "- other stuff here")
     assert changed_in_place("- see [doc](ops/backup.md)", "- read [the doc](ops/backup.md) first")
+
+
+def test_a_call_without_a_store_uses_the_only_one_or_says_which(env, monkeypatch):
+    """Round 16: edit unappend='<id>' without store returned "no store None; stores: ['team']"."""
+    svc, ws = env["svc"], env["ws"]
+    assert len(svc.stores) > 1
+    names = ", ".join(sorted(svc.stores))
+    with pytest.raises(StoreError, match=re.escape(f"give store= (one of: {names})")):
+        svc.t_read(AGENT, None, "notes/mqtt.md")
+    with pytest.raises(StoreError, match=re.escape(f"no store 'nope': give store= one of: {names}")):
+        svc.t_list(AGENT, "nope")
+    r = svc.t_edit(AGENT, "ws", "notes/mqtt.md", append="- mine")
+    u = svc.t_edit(AGENT, None, None, unappend=r["append_id"])       # the commit says which store
+    assert u["store"] == "ws" and "- mine" not in ws.read_raw("notes/mqtt.md")[0]
+    monkeypatch.setattr(svc, "stores", {"ws": ws})                    # an instance serving one store
+    assert svc.t_read(AGENT, None, "notes/mqtt.md")["store"] == "ws"
+    r = svc.t_edit(AGENT, None, "notes/mqtt.md", append="- again")
+    assert svc.t_edit(AGENT, None, None, unappend=r["append_id"])["store"] == "ws"

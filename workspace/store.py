@@ -788,7 +788,8 @@ class Store:
             if size > budget:
                 over = f"page is {size // 1024} KB, over the store's {budget // 1024} KB budget: "
                 if self.is_log(rel, text):                       # a log's own history has nowhere further to go
-                    archive = f"{rel[:-3]}-to-{time.strftime('%Y-%m')}.md"
+                    stem = rel[:-7] if rel.endswith("-log.md") else rel[:-3]
+                    archive = f"{stem}-to-{time.strftime('%Y-%m')}-log.md"   # still *-log.md: a log, demoted
                     out["warning"] = over + (f"move its oldest entries to {archive} (frontmatter type: log, "
                                              f"status: archived) and link that page from this one's intro")
                 else:
