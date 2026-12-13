@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.8.4 (2026-12-13)
 
 - **A call without `store` uses the instance's only store, or says which to give.** `edit unappend=<id>` (and
   a path with no store) returned "no store None; stores: ['team']". Every tool now takes `store` as optional:
