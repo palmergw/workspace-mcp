@@ -2682,3 +2682,14 @@ def test_a_call_without_a_store_uses_the_only_one_or_says_which(env, monkeypatch
     assert svc.t_read(AGENT, None, "notes/mqtt.md")["store"] == "ws"
     r = svc.t_edit(AGENT, None, "notes/mqtt.md", append="- again")
     assert svc.t_edit(AGENT, None, None, unappend=r["append_id"])["store"] == "ws"
+
+
+def test_the_store_template_matches_the_documented_store_yaml():
+    """Round 17: docs/operations.md demoted archived pages; the template a store is made from didn't."""
+    import yaml
+    root = Path(__file__).parents[1]
+    doc = (root / "docs/operations.md").read_text()
+    documented = yaml.safe_load(doc.split("### store.yaml", 1)[1].split("```yaml\n", 1)[1].split("```", 1)[0])
+    template = yaml.safe_load((root / "provision/store-template/store.yaml").read_text())
+    assert template["search"]["demote"] == documented["search"]["demote"]
+    assert template["search"]["meta_fields"] == documented["search"]["meta_fields"]

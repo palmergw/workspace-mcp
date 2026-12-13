@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The store template demotes archived pages too**, as the operations doc says (`status: [retired,
+  archived]`); 2.8.4 changed only the doc. A test now keeps the template's `search.demote` and `meta_fields`
+  in step with the documented store.yaml.
+
 ## 2.8.4 (2026-12-13)
 
 - **A call without `store` uses the instance's only store, or says which to give.** `edit unappend=<id>` (and

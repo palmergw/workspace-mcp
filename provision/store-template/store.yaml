@@ -12,7 +12,7 @@ search:
   exclude: []                          # path globs never indexed, e.g. ['bench/*', 'archive/*']
   demote:
     paths: ['*-log.md']                # listed after every other hit
-    where: {status: [retired]}
+    where: {status: [retired, archived]}
   meta_fields: [tags, aliases, owner, system]   # frontmatter fields matched by search
 # instructions: full                   # full (default for default-searched stores) or summary
 # secret_scan: true                    # refuse writes that look like they hold a secret (default on)

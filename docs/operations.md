@@ -102,7 +102,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 ```yaml
 kind: workspace                  # or mirror
 writer: workspace-mcp
-purpose: one line: what the store covers (scopes its operating rules)
+purpose: "one line: what the store covers"   # scopes its operating rules
 conventions: handbook/start-here.md      # its '## Must' section is served to agents; the page is protected
 rules: handbook/operating-rules.md       # same
 protected: [handbook/]           # folders (end in /) and pages that change only by pull request
