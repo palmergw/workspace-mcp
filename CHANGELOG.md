@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.1 (2026-12-13)
 
 - **`unappend` needs no path.** An append touches one page, which its commit names, so `unappend` finds it from
   the id. `edit` without a path crashed with "internal error in edit" (a smaller model retried 5 times); every
