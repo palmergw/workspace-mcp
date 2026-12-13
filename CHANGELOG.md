@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.8.2 (2026-12-13)
 
 - **"Changed in place" is judged by identity, not resemblance.** Replacing another author's fresh table row
   with a different row passed the guard, because rows share their pipes and layout (character ratio 0.5–0.75
