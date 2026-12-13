@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.0 (2026-12-13)
 
 - **`edit` with `unappend=<append_id>` removes exactly what one append added**, wherever those lines now sit
   (`git blame` follows them), with no revision. Removing an appended line with old/new was refused in 16 of 26
