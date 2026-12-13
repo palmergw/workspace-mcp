@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.8.5 (2026-12-13)
 
 - **The store template demotes archived pages too**, as the operations doc says (`status: [retired,
   archived]`); 2.8.4 changed only the doc. A test now keeps the template's `search.demote` and `meta_fields`
