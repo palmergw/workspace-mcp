@@ -203,10 +203,51 @@ def test_entries_added_at_one_spot_by_edit_conflict_and_append_does_not(env):
     svc.t_create(OWNER, "ws", "notes/elog.md", "# Log\n\n- start\n")
     r0 = rev(ws, "notes/elog.md")
     svc.t_edit(AGENT, "ws", "notes/elog.md", "- start", "- start\n- e1", r0)
-    with pytest.raises(StoreError, match="overlaps the text you are changing"):
+    with pytest.raises(StoreError) as e:
         svc.t_edit(OWNER, "ws", "notes/elog.md", "- start", "- start\n- e2", r0)
+    msg = str(e.value)
+    assert "others added lines at the same place" in msg and "They added: '- e1'." in msg and "append=" in msg
+    assert "overlaps" not in msg
     svc.t_edit(OWNER, "ws", "notes/elog.md", append="- e2")
     assert ws.read_raw("notes/elog.md")[0] == "# Log\n\n- start\n- e1\n- e2\n"
+    r1 = rev(ws, "notes/elog.md")                       # they added, but I change the line: a real overlap
+    svc.t_edit(AGENT, "ws", "notes/elog.md", "- e2", "- e2\n- e3", r1)
+    with pytest.raises(StoreError, match="overlaps the text you are changing"):
+        svc.t_edit(OWNER, "ws", "notes/elog.md", "- e2", "- e2 (done)", r1)
+    r2 = rev(ws, "notes/elog.md")                       # I add, but they changed the line: a real overlap
+    svc.t_edit(AGENT, "ws", "notes/elog.md", "- e3", "- e3 (done)", r2)
+    with pytest.raises(StoreError, match="overlaps the text you are changing"):
+        svc.t_edit(OWNER, "ws", "notes/elog.md", "- e3", "- e3\n- e4", r2)
+
+
+def test_lines_added_and_conflict_hunks():
+    from workspace.store import conflict_hunks, lines_added
+    assert lines_added(["a", "", "b"], ["a", "", "b", "", "a", "c"]) == ["a", "c"]
+    base = b"# L\n\n=========================================\n- a\n\nend\n"     # a marker look-alike
+    assert conflict_hunks(base.replace(b"- a\n", b"- a\n- b\n"), base, base.replace(b"- a\n", b"- a\n- c\n")) == \
+        [(["- b"], [], ["- c"])]
+    assert conflict_hunks(base.replace(b"- a", b"- A"), base, base.replace(b"- a", b"- aa")) == \
+        [(["- A"], ["- a"], ["- aa"])]
+
+
+def test_an_insert_next_to_others_inserts_is_told_so_even_when_both_bumped_verified(env):
+    """The store's conventions have agents bump `verified` with every change, and others append to the log
+    below; the conflict is only the two rows, so the refusal lists the other agent's row, not the log lines."""
+    svc, ws = env["svc"], env["ws"]
+    page = ("---\ntitle: Index\nverified: 2026-12-01\n---\n\n## Index\n\n| id | what |\n|---|---|\n| 1 | one |\n\n"
+            "## Log\n\n- start\n")
+    svc.t_create(OWNER, "ws", "notes/idx.md", page)
+    r0 = rev(ws, "notes/idx.md")
+    svc.t_edit(OWNER, "ws", "notes/idx.md", revision=r0, edits=[
+        {"old": "verified: 2026-12-01", "new": "verified: 2026-12-12"},
+        {"old": "| 1 | one |", "new": "| 1 | one |\n| 2 | two |"}])
+    svc.t_edit(OWNER, "ws", "notes/idx.md", append="\n".join(f"- log {i}" for i in range(12)), heading="Log")
+    with pytest.raises(StoreError) as e:
+        svc.t_edit(AGENT, "ws", "notes/idx.md", revision=r0, edits=[
+            {"old": "verified: 2026-12-01", "new": "verified: 2026-12-12"},
+            {"old": "| 1 | one |", "new": "| 1 | one |\n| 2 | two, said differently |"}])
+    msg = str(e.value)
+    assert "others added lines at the same place" in msg and "They added: '| 2 | two |'." in msg, msg
 
 
 def test_append_adds_lines_without_a_revision_and_never_conflicts(env):
@@ -240,6 +281,75 @@ def test_append_adds_lines_without_a_revision_and_never_conflicts(env):
         svc.t_edit(AGENT, "ws", "notes/none.md", append="- c")
     with pytest.raises(StoreError, match="give the revision"):
         svc.t_edit(AGENT, "ws", "notes/log.md", "x", "y")
+
+
+def test_append_with_a_revision_lists_what_others_added_since(env):
+    """An agent reads a list, decides its entry is missing and appends; another agent added an equivalent entry in
+    between. append never refuses, but given the revision it lists the lines added to the section since."""
+    svc, ws = env["svc"], env["ws"]
+    a2 = Identity("agent-2", "pytest")
+    svc.t_create(OWNER, "ws", "notes/dup.md", "# D\n\n## Known\n\n- alpha\n\n## Other\n\ny\n")
+    r0 = rev(ws, "notes/dup.md")
+    r = svc.t_edit(AGENT, "ws", "notes/dup.md", append="- beta", heading="Known", revision=r0)
+    assert r["added_since"] == [] and "check" not in r
+    svc.t_edit(OWNER, "ws", "notes/dup.md", "y\n", "y2\n", rev(ws, "notes/dup.md"))   # another section: not listed
+    r = svc.t_edit(a2, "ws", "notes/dup.md", append="- Beta, reworded", heading="Known", revision=r0)
+    assert r["added_since"] == ["- beta"] and "remove yours" in r["check"]
+    assert r["remove_mine"] == {"old": "- Beta, reworded\n", "new": "", "lines": "7-8"}
+    svc.t_edit(a2, "ws", "notes/dup.md", revision=r["revision"], edits=[r["remove_mine"]])   # as the check says
+    assert ws.read_raw("notes/dup.md")[0] == "# D\n\n## Known\n\n- alpha\n- beta\n\n## Other\n\ny2\n"
+    r = svc.t_edit(a2, "ws", "notes/dup.md", append="- z", revision=r0)                 # no heading: the page
+    assert r["added_since"] == ["- beta", "y2"]
+    r = svc.t_edit(a2, "ws", "notes/dup.md", append="- q", revision="1" * 40)
+    assert "added_since" not in r and "can't be listed" in r["added_since_unknown"]
+    me = dataclasses.replace(AGENT, run=svc.resolve_run("dups", AGENT))
+    r1 = rev(ws, "notes/dup.md")
+    svc.t_edit(me, "ws", "notes/dup.md", append="- m1", heading="Known", revision=r1)
+    assert svc.t_edit(me, "ws", "notes/dup.md", append="- m2", heading="Known", revision=r1)["added_since"] == []
+    svc.t_create(OWNER, "ws", "notes/many.md", "# M\n\n- start\n")
+    rm = rev(ws, "notes/many.md")
+    svc.t_edit(OWNER, "ws", "notes/many.md", append="\n".join(f"- n{i}" for i in range(25)))
+    r = svc.t_edit(AGENT, "ws", "notes/many.md", append="- mine", revision=rm)
+    assert r["added_since"] == [f"- n{i}" for i in range(5, 25)] and r["added_since_more"] == 5
+    svc.t_create(OWNER, "ws", "notes/new-sec.md", "# N\n\n- a\n")                      # section added since
+    rn = rev(ws, "notes/new-sec.md")
+    svc.t_edit(OWNER, "ws", "notes/new-sec.md", append="\n## Later\n\n- l1")
+    assert svc.t_edit(AGENT, "ws", "notes/new-sec.md", append="- l2", heading="Later",
+                      revision=rn)["added_since"] == ["- l1"]
+
+
+def test_an_exact_repeat_appended_since_can_be_removed_as_the_result_says(env):
+    svc, ws = env["svc"], env["ws"]
+    svc.t_create(OWNER, "ws", "notes/rep.md", "# R\n\n## List\n\n- a\n\n## Next\n\nx\n")
+    r0 = rev(ws, "notes/rep.md")
+    svc.t_edit(OWNER, "ws", "notes/rep.md", append="- same", heading="List")
+    r = svc.t_edit(AGENT, "ws", "notes/rep.md", append="- same", heading="List", revision=r0)
+    assert r["added_since"] == ["- same"]
+    with pytest.raises(StoreError, match="2 times"):                       # why the result scopes it
+        svc.t_edit(AGENT, "ws", "notes/rep.md", "- same\n", "", r["revision"])
+    svc.t_edit(AGENT, "ws", "notes/rep.md", revision=r["revision"], edits=[r["remove_mine"]])
+    assert ws.read_raw("notes/rep.md")[0] == "# R\n\n## List\n\n- a\n- same\n\n## Next\n\nx\n"
+    svc.t_create(OWNER, "ws", "notes/rep2.md", "# R\n\nText.\n")                     # with a paragraph break,
+    r0 = rev(ws, "notes/rep2.md")                                                       # at the end of the file
+    svc.t_edit(OWNER, "ws", "notes/rep2.md", append="\nSame.")
+    r = svc.t_edit(AGENT, "ws", "notes/rep2.md", append="\nSame.", revision=r0)
+    svc.t_edit(AGENT, "ws", "notes/rep2.md", revision=r["revision"], edits=[r["remove_mine"]])
+    assert ws.read_raw("notes/rep2.md")[0] == "# R\n\nText.\n\nSame.\n"
+
+
+def test_a_blank_line_between_list_items_or_table_rows_is_dropped_when_appending():
+    from workspace.store import append_text
+    page = ("# B\n\n## List\n\n- a\n\n## Num\n\n1. a\n\n## Table\n\n| k | v |\n|---|---|\n| a | 1 |\n\n"
+            "## Prose\n\nText.\n\n## Mixed\n\n- a\n")
+    page = append_text(page, "\n- b", "List")
+    page = append_text(page, "\n2. b", "Num")
+    page = append_text(page, "\n| b | 2 |", "Table")
+    page = append_text(page, "\n- a list after prose", "Prose")
+    page = append_text(page, "\nA paragraph after the list.", "Mixed")
+    assert page == ("# B\n\n## List\n\n- a\n- b\n\n## Num\n\n1. a\n2. b\n\n## Table\n\n| k | v |\n|---|---|\n"
+                    "| a | 1 |\n| b | 2 |\n\n## Prose\n\nText.\n\n- a list after prose\n\n## Mixed\n\n- a\n\n"
+                    "A paragraph after the list.\n")
+    assert append_text("# W\r\n\r\n- a\r\n", "\n- b") == "# W\r\n\r\n- a\r\n- b\r\n"
 
 
 def test_reads_do_not_wait_for_a_write_in_progress(env):
@@ -285,15 +395,41 @@ def test_a_write_pushes_without_fetching_first(env, monkeypatch):
 
 def test_a_missing_page_suggests_the_path_meant_and_says_when_it_last_synced(env):
     svc, ws = env["svc"], env["ws"]
-    with pytest.raises(StoreError, match=r"no file 'traefik.md' in store ws\. Did you mean 'notes/traefik.md'\? "
-                                         r"\(this instance last synced from the remote \d+ s ago"):
-        svc.t_read(AGENT, "ws", "traefik.md")
     with pytest.raises(StoreError, match=r"Did you mean 'notes/mqtt.md'"):
         svc.t_edit(AGENT, "ws", "MQTT.md", "a", "b", "0" * 40)
-    with pytest.raises(StoreError, match=r"no file 'notes/zzz.md' in store ws \(this instance"):
+    with pytest.raises(StoreError, match=r"no file 'notes/zzz.md' in store ws$"):     # only this instance writes
+        svc.t_read(AGENT, "ws", "notes/zzz.md")
+    svc.t_create(AGENT, "ws", "notes/own.md", "# Own\n")
+    svc.sync_all()
+    with pytest.raises(StoreError, match=r"in store ws$"):                            # its own writes don't count
+        svc.t_read(AGENT, "ws", "notes/zzz.md")
+    (ws.path / "notes/unpushed.md").write_text("x\n")          # a commit whose push failed, then a sync
+    ws.git("add", "-A")
+    ws.git("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "unpushed")
+    ws.pull()
+    assert not ws.others_writing
+    push_owner_change(env, {"notes/other.md": "# Other\n"})                          # another writer
+    with pytest.raises(StoreError, match=r"no file 'notes/zzz.md' in store ws \(this instance last synced from "
+                                         r"the remote \d+ s ago"):
         svc.t_read(AGENT, "ws", "notes/zzz.md")
     with pytest.raises(StoreError, match=r"no file 'a2.md' in store docs$"):           # no remote: no sync
         svc.t_read(AGENT, "docs", "a2.md")
+
+
+def test_a_read_of_a_path_without_its_folder_serves_the_one_page_it_names(env):
+    svc, ws = env["svc"], env["ws"]
+    r = svc.t_read(AGENT, "ws", "traefik.md")
+    assert r["path"] == "notes/traefik.md" and r["resolved_from"] == "traefik.md" and "full path" in r["note"]
+    full = svc.t_read(AGENT, "ws", "notes/traefik.md")
+    assert {k: v for k, v in r.items() if k not in ("resolved_from", "note")} == full
+    with pytest.raises(StoreError, match=r"Did you mean 'notes/traefik.md'"):          # writes are not resolved
+        svc.t_edit(AGENT, "ws", "traefik.md", "a", "b", r["revision"])
+    svc.t_create(OWNER, "ws", "team/traefik.md", "# Another\n")
+    with pytest.raises(StoreError, match=r"Did you mean 'notes/traefik.md' or 'team/traefik.md'"):
+        svc.t_read(AGENT, "ws", "traefik.md")                                       # two candidates: refused
+    with pytest.raises(StoreError, match=r"Did you mean 'notes/mqtt.md'"):             # same name, other folder
+        svc.t_read(AGENT, "ws", "other/mqtt.md")
+    assert svc.t_read(AGENT, "docs", "a.md")["path"] == "a.md"                       # no resolution when it exists
 
 
 def test_own_run_may_edit_from_a_revision_it_made_stale(env):
@@ -773,7 +909,7 @@ def test_service_issues_unique_run_ids(env):
     assert svc.resolve_run("nas-backup", me, window=0) != x    # a later session gets its own
 
 
-@pytest.mark.parametrize("bad", ["", "has space", "x" * 57, "line\nInjected: 1", "-lead", "a~zz", "a~1234567"])
+@pytest.mark.parametrize("bad", ["", "  ", "---", "~~", "\u00e9"])
 def test_run_label_validation(bad):
     from workspace.server import run_label
     if bad == "":
@@ -781,6 +917,28 @@ def test_run_label_validation(bad):
     else:
         with pytest.raises(StoreError):
             run_label(bad)
+
+
+@pytest.mark.parametrize("given, stored", [
+    ("has space", "has-space"), ("A6 ticket 42", "A6-ticket-42"), ("x" * 57, "x" * 56),
+    ("line\nInjected: 1", "line-Injected:-1"), ("-lead", "lead"), ("a~zz", "a-zz"), ("a~1234567", "a-1234567"),
+    (" kuma-monitors ", "kuma-monitors"), ("kuma~abc123", "kuma~abc123"), ("a  /  b", "a-b"),
+    ("A6 ticket 42~87eb12", "A6-ticket-42~87eb12")])
+def test_run_labels_with_other_characters_are_normalised_not_refused(given, stored):
+    from workspace.server import run_label
+    assert run_label(given) == stored == run_label(stored)
+
+
+def test_a_run_label_with_spaces_works_end_to_end(env):
+    svc, ws = env["svc"], env["ws"]
+    rid = svc.resolve_run("A6 ticket 42", AGENT)
+    assert rid.startswith("A6-ticket-42~")
+    svc.t_create(dataclasses.replace(AGENT, run=rid), "ws", "notes/sp.md", "# Sp\n")
+    assert [c["run"] for c in svc.t_history(AGENT, "ws", run="A6 ticket 42")] == [rid]
+    with pytest.raises(StoreError, match=re.escape(rid)):        # revert takes the ID; the label finds it
+        svc.t_revert(AGENT, "ws", undo_run="A6 ticket 42")
+    svc.t_revert(AGENT, "ws", undo_run=rid)
+    assert not (ws.path / "notes/sp.md").exists()
 
 
 def test_every_remote_git_call_uses_the_store_key(env, monkeypatch):
@@ -1766,8 +1924,10 @@ def test_mcp_over_http(env, mode, caplog):
             bad = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old": "listens on 1883/tcp",
                                              "new": "x", "revision": rv})
             assert bad.is_error and "changed since you read it" in bad.content[0].text
-            ap = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "append": "- checked"})
-            assert not ap.is_error and json.loads(ap.content[0].text)["revision"], ap.content
+            ap = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "append": "- checked",
+                                            "revision": rv})
+            got = json.loads(ap.content[0].text) if not ap.is_error else {}
+            assert got.get("revision") and any("router must still" in x for x in got["added_since"]), ap.content
             bad = await s.call_tool("edit", {"store": "ws", "path": "handbook/rules.md", "old": "x", "new": "y",
                                              "revision": rv})
             assert bad.is_error and "protected" in bad.content[0].text

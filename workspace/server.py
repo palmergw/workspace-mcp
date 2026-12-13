@@ -60,7 +60,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from . import __version__
 from .auth import Auth, JwtConfig
 from .registry import GitHubApp, StoreSpec, decode_key, load_callers, load_registry, parse_ws_stores
-from .store import Identity, Index, Store, StoreError, apply_edit, heading_anchors, json_size, read_view
+from .store import Identity, Index, Stale, Store, StoreError, apply_edit, heading_anchors, json_size, read_view
 
 log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
@@ -82,8 +82,9 @@ servers may be connected too, each with its own stores: search the one whose sto
 - Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
   revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If others changed
   other parts of the page since, your edit is merged; if they changed the same text, re-read and redo. To add
-  lines to a log, list or table, use `edit` with append='<lines>' (heading= for the end of a section), not
-  old/new: no revision, never a conflict. `create` adds a file. Never write secret values; name where a secret lives instead.
+  lines to a log, list or table, use `edit` with append='<lines>' (heading= for the end of a section) and the
+  revision you read, not old/new: it never conflicts. If the result lists `added_since` (lines others added
+  since you read) and one already says what yours says, remove yours: edit with edits=[<its remove_mine>]. `create` adds a file. Never write secret values; name where a secret lives instead.
 - Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
   `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
   nothing until they merge it. Give the user the link it returns.
@@ -197,14 +198,22 @@ RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,55}(~[0-9a-f]{6})?")
 
 
 def run_label(value: str | None) -> str:
-    """A run label or ID as stored in the Run: trailer; refuses anything that could break a trailer line."""
+    """A run label or ID as stored in the Run: trailer. Characters a label can't hold (spaces, newlines, '~' not
+    starting an ID) become '-', so 'A6 ticket 42' is stored as 'A6-ticket-42'; the same input always gives the
+    same label. Refused only if no letter or digit is left."""
     if not value:
         return ""
     value = value.strip()
-    if not RUN_RE.fullmatch(value):
+    if RUN_RE.fullmatch(value):
+        return value
+    m = re.search(r"~[0-9a-f]{6}$", value)               # an ID issued for a label that was normalised
+    suffix, value = (m.group(0), value[:m.start()]) if m else ("", value)
+    base = re.sub(r"[^A-Za-z0-9._:-]+", "-", value)
+    base = re.sub(r"-{2,}", "-", base).lstrip("._:-")[:56].rstrip("-")
+    if not base:
         raise StoreError("run must be a short label (letters, digits and . _ : -, up to 56 characters, e.g. "
                          "'kuma-monitors'), or the run ID a write returned (label~abc123)")
-    return value
+    return base + suffix
 
 
 READ_OVERHEAD = 400      # bytes of a read result besides its text: keys, indentation, revision, line counts
@@ -721,7 +730,15 @@ class Service:
         results to a file still shows its model the page."""
         store, path, heading, lines, note = self._link_args(url, store, path, heading, lines)
         s = self.store(store)
-        text, rev, head = s.read_served(path)            # never waits for a write's fetch and push
+        given = None
+        try:
+            text, rev, head = s.read_served(path)        # never waits for a write's fetch and push
+        except Stale:
+            meant = s.resolve(path)                      # incidents.md -> team/incidents.md, if only one
+            if not meant:
+                raise
+            given, path = path, meant
+            text, rev, head = s.read_served(path)
         r = self.with_rules(who, [s.name], {"store": store, "path": path})
         budget = self.cap(who) - READ_OVERHEAD - json_size(path) - json_size(r.get("store_rules", ""))
         out = {**r, **read_view(text, rev, heading, lines, max(budget, min(self.cap(who), 1000)))}
@@ -730,6 +747,10 @@ class Service:
         out.update(s.links(rel, head, text, (lo, hi) if (heading or lines) else None, heading))
         if heading:
             out["heading"] = heading
+        if given:
+            out["resolved_from"] = given
+            note = " ".join(x for x in (note, f"{given!r} is not a page; this is {path!r}, the only page with that "
+                                        f"path inside a folder. Give the full path to edit it.") if x)
         if note:
             out["note"] = note
         return out
@@ -749,7 +770,8 @@ class Service:
             if propose:
                 raise StoreError("append can't be proposed; propose an edit (old, new) instead")
             s = self.store(store)
-            r = {"store": s.name, **self.written(s, lambda: s.append(who, path, append, heading, review))}
+            r = {"store": s.name, **self.written(s, lambda: s.append(who, path, append, heading, review,
+                                                                     revision or None))}
             return self.with_rules(who, [s.name], r)
         if not revision:
             raise StoreError("give the revision read returned (or append= to add lines without one)")
@@ -824,10 +846,11 @@ class Service:
         return {"store": s.name, "requests": s.reviews(), "proposals": s.proposals()}
 
     def t_history(self, who, store, path=None, author=None, session=None, limit=20, run=None):
-        return self.store(store).history(path, author, session, max(1, min(limit, 200)), run)
+        return self.store(store).history(path, author, session, max(1, min(limit, 200)), run_label(run) or None)
 
     def t_revert(self, who, store, commit=None, since=None, session=None, commits=None, undo_run=None):
         s = self.store(store)
+        undo_run = run_label(undo_run) or None
         r = self.written(s, lambda: s.revert(who, commit, session, since, commits, undo_run))
         return r
 
@@ -950,7 +973,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         line range (lines='40-80', '120-' to the end, '-15' the first 15, or '82' for one line), or both (the
         lines within that section). Instead of store and path, url= takes a link a person pasted (to a page in a
         served store, with #L40-L80 or #heading) or the short form store:path#Heading; ref= is the same. Returns the revision to pass to edit or delete, and `url` / `url_latest`:
-        links a person can open at that spot."""
+        links a person can open at that spot. A path given without its folder (incidents.md for
+        team/incidents.md) is served when only one page matches; the result's `path` is the full one to edit."""
         return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, url or ref, store=store, path=path)
 
     @mcp.tool(name="list")
@@ -972,8 +996,10 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         lines?}, ...]: applied in order as one commit, and if any fails nothing is saved. `revision` is what read
         returned; if someone changed other parts of the file since, the edit is merged with theirs (the result
         says `merged`); if they changed the same lines or lines next to them, it is refused: re-read and redo. append='<lines>': add
-        lines at the end of the page, or of the section under `heading`, with no revision and no conflict (logs,
-        lists, table rows; start with a blank line for a new paragraph). `run`: your
+        lines at the end of the page, or of the section under `heading`, never refused for a conflict (logs,
+        lists, table rows; they continue the list or table; start with a blank line only for a new paragraph of
+        prose). Give append the revision you read: the result's `added_since` lists lines others added to that
+        section in between; if one says what your line says, remove yours with edits=[remove_mine]. `run`: your
         task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's

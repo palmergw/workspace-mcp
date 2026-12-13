@@ -374,6 +374,7 @@ class Store:
     open_pr: Callable[[str, str, str, str], str] | None = None  # (head, base, title, body) -> PR URL (GitHub App)
     web_base: str | None = None        # from the registry's web_url: where people view the repo
     served: str | None = None          # the last commit known to be on the remote: reads come from it, lock-free
+    others_writing: bool = False       # a sync since start brought commits this instance didn't make
 
     def _env(self, extra: dict | None = None) -> dict:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -445,10 +446,13 @@ class Store:
         """Fast-forward to the remote. Returns True if HEAD moved."""
         if not self.remote:
             return False
-        before = self.head()
+        before, known = self.head(), self.served
         self.git("fetch", "-q", "origin", self.branch, remote=True)
         self.git("reset", "-q", "--hard", f"origin/{self.branch}")   # the service never keeps unpushed work
         self.served = self.head()
+        if known and self.served != known:               # served holds only commits on the remote: its own
+                                                         # pushes are there already; an unpushed commit isn't
+            self.others_writing = True
         return self.served != before
 
     # ---- manifest & protection ---------------------------------------------------------------
@@ -581,9 +585,9 @@ class Store:
             text, rev = self.read_raw(path)
             return text, rev, self.head()
 
-    def missing(self, path: str) -> Stale:
-        """No such page: suggest pages the caller may have meant (a path relative to a folder, or the same name
-        elsewhere), and say when the clone last caught up with the remote."""
+    def near(self, path: str) -> tuple[list[str], bool]:
+        """Pages the caller may have meant by a path that isn't there, and whether they are the same path inside
+        a folder (incidents.md -> team/incidents.md) rather than the same name elsewhere."""
         want = str(path).strip().lstrip("/")
         name = want.rsplit("/", 1)[-1].lower()
         try:
@@ -591,12 +595,23 @@ class Store:
                      and self.served else self.files())
         except StoreError:
             paths = []
-        near = [p for p in paths if p.endswith("/" + want)] or \
-            [p for p in paths if p.rsplit("/", 1)[-1].lower() == name and p != want]
+        inside = [p for p in paths if p.endswith("/" + want)]
+        return inside or [p for p in paths if p.rsplit("/", 1)[-1].lower() == name and p != want], bool(inside)
+
+    def resolve(self, path: str) -> str | None:
+        """The one page `path` names inside a folder, if exactly one does: what read serves for it."""
+        near, inside = self.near(path)
+        return near[0] if inside and len(near) == 1 else None
+
+    def missing(self, path: str) -> Stale:
+        """No such page: suggest pages the caller may have meant (a path relative to a folder, or the same name
+        elsewhere). Once other writers have been seen, say when the clone last caught up with the remote."""
+        want = str(path).strip().lstrip("/")
+        near, _ = self.near(path)
         msg = f"no file {want!r} in store {self.name}"
         if near:
             msg += f". Did you mean {' or '.join(repr(p) for p in near[:3])}?"
-        synced = self.health.get("sync_ok") if self.remote else None
+        synced = self.health.get("sync_ok") if self.remote and self.others_writing else None
         if synced:
             msg += (f" (this instance last synced from the remote {int(time.time() - synced)} s ago: a page "
                     f"another writer added since then appears after the next sync)")
@@ -677,7 +692,7 @@ class Store:
     def _blob_at(self, commit: str, rel: str) -> str:
         return self.git("rev-parse", "-q", "--verify", f"{commit}:{rel}", check=False).strip()
 
-    def stale_error(self, rel: str, expected: str, overlap: bool = False) -> Stale:
+    def stale_error(self, rel: str, expected: str, overlap: bool = False, added: list[str] | None = None) -> Stale:
         """The current revision is not echoed: the agent must read the file again, so a passing check means it
         saw the current text. (An edit whose text nobody else touched is merged instead: see edit.)"""
         who = []
@@ -690,6 +705,14 @@ class Store:
         except StoreError:
             pass
         by = f" (changed by {', '.join(who[:3])})" if who else ""
+        if added is not None:                            # both sides only added lines, at the same place
+            shown = "; ".join(repr(line) for line in added[-10:]) + (f" (and {len(added) - 10} more)"
+                                                                      if len(added) > 10 else "")
+            return Stale(f"{rel} changed since you read it{by}: others added lines at the same place as yours, so "
+                         f"which goes first is unclear. They added: {shown}. If one of them is what you meant to "
+                         f"add, there is nothing to do. To add a line to a list, table or log, use edit with "
+                         f"append='<lines>' (heading= for the end of a section) and your revision; to add it at this "
+                         f"exact place, read the page again and redo the edit.")
         what = ", and the change overlaps the text you are changing" if overlap else ""
         return Stale(f"{rel} changed since you read it{by}{what}. Read it again (the section you are changing is "
                      f"enough) and redo the edit with the revision that read returns.")
@@ -1065,7 +1088,10 @@ class Store:
                 raise self.stale_error(rel, revision) from None
             out = merge_text(text.encode(), base, mine.encode())
             if out is None:
-                raise self.stale_error(rel, revision, overlap=True)
+                hunks = conflict_hunks(text.encode(), base, mine.encode())
+                add_add = bool(hunks) and all(not any(x.strip() for x in b) for _, b, _ in hunks)
+                theirs = [x for c, _, _ in hunks for x in c if x.strip()]   # what others added at that place
+                raise self.stale_error(rel, revision, overlap=True, added=theirs if add_add and theirs else None)
             text, merged = out.decode("utf-8"), True
         r = self._write_locked(who, rel, text, current, f"Edit {rel}", review=review)
         if merged:
@@ -1074,9 +1100,11 @@ class Store:
         return r
 
     def append(self, who: Identity, path: str, text: str, heading: str | None = None,
-               review: str | None = None) -> dict:
+               review: str | None = None, revision: str | None = None) -> dict:
         """Add lines at the end of the page, or of the section under `heading` (after its sub-sections). Needs
-        no revision and never conflicts: it goes onto the page as it is when the write runs."""
+        no revision and never conflicts: it goes onto the page as it is when the write runs. Given the revision
+        the caller read, the result also lists `added_since`: lines others added to that section in between, so
+        the caller can see whether one already says what its line says."""
         rel = self.rel(path)
         self.require_write(rel)
         if not (text or "").strip():
@@ -1084,9 +1112,53 @@ class Store:
         with self.lock:
             def write():
                 page, current = self.read_raw(rel)
-                return self._write_locked(who, rel, append_text(page, text, heading), current,
-                                          f"Append to {rel}" + (f" ({heading})" if heading else ""), review=review)
+                since = self.added_since(rel, page, current, revision, heading, who) if revision else None
+                out, first, added = append_at(page, text, heading)
+                r = self._write_locked(who, rel, out, current,
+                                       f"Append to {rel}" + (f" ({heading})" if heading else ""), review=review)
+                if since is not None:
+                    r.update(since)
+                    if since.get("added_since"):             # an exact repeat would match old twice: scope it
+                        r["remove_mine"] = {"old": "\n".join(added) + "\n", "new": "",
+                                            "lines": f"{first}-{first + len(added)}"}
+                return r
             return self._attempts(write)
+
+    ADDED_SINCE_MAX = 20
+
+    def added_since(self, rel: str, page: str, current: str, revision: str, heading: str | None,
+                    who: Identity) -> dict:
+        """Non-blank lines in the page's (or section's) current text that weren't in it at `revision` (counted:
+        a line there twice now and once then is listed once; a line that only moved is not)."""
+        if revision == current or self.own_run_since(rel, revision, who):
+            return {"added_since": []}
+        base = self.past_version(rel, revision)
+        if base is None:
+            return {"added_since_unknown": "that revision isn't a recent version of this page, so what others added "
+                                           "since can't be listed. Read the page if your line might repeat one."}
+
+        def part(text: str) -> list[str] | None:
+            rows = text.replace("\r\n", "\n").split("\n")
+            if not heading:
+                return rows
+            try:
+                lo, hi = section_span(text, heading)
+            except StoreError:
+                return None
+            return rows[lo:hi]                           # the section's body, without its heading line
+        old, now = part(base.decode("utf-8", "replace")), part(page)
+        if now is None:
+            return {"added_since": []}
+        added = lines_added(old or [], now)
+        r: dict = {"added_since": added[-self.ADDED_SINCE_MAX:]}        # the latest: nearest to your line
+        if len(added) > self.ADDED_SINCE_MAX:
+            r["added_since_more"] = len(added) - self.ADDED_SINCE_MAX
+        if added:
+            r["check"] = ("the lines in added_since were added to this " + ("section" if heading else "page") +
+                          " after your revision (by others, or by your own earlier writes). If one already says what "
+                          "your line says, remove yours: edit with edits=[remove_mine] and the revision this result "
+                          "returns.")
+        return r
 
     def history(self, path: str | None = None, author: str | None = None, session: str | None = None,
                 limit: int = 20, run: str | None = None, exact_run: bool = False) -> list[dict]:
@@ -1213,6 +1285,49 @@ def apply_edits(text: str, edits: list[dict]) -> str:
     return text
 
 
+def lines_added(old: list[str], new: list[str]) -> list[str]:
+    """Non-blank lines of `new` beyond those in `old`, counted (a line there twice now and once then is listed
+    once; a line that only moved is not). Linear: a diff is slow on pages of repeated lines."""
+    left = Counter(line for line in old if line.strip())
+    added = []
+    for line in new:
+        if not line.strip():
+            continue
+        if left[line]:
+            left[line] -= 1                              # was there: the earliest copies count as the old ones
+        else:
+            added.append(line)
+    return added
+
+
+def conflict_hunks(current: bytes, base: bytes, mine: bytes) -> list[tuple[list[str], list[str], list[str]]]:
+    """The parts a three-way merge can't settle, as (current, base, mine) lines each. Markers carry a random tag
+    and an unusual width, so a page line that looks like one is not taken for one."""
+    tag, size = secrets.token_hex(6), 41
+    with tempfile.TemporaryDirectory(prefix="ws-merge-") as d:
+        names = []
+        for n, data in (("current", current), ("base", base), ("mine", mine)):
+            Path(d, n).write_bytes(data)
+            names.append(str(Path(d, n)))
+        r = subprocess.run(["git", "merge-file", "-p", "-q", "--diff3", f"--marker-size={size}",
+                            "-L", f"c{tag}", "-L", f"b{tag}", "-L", f"m{tag}", *names], capture_output=True)
+    marks = {"<" * size + f" c{tag}": 0, "|" * size + f" b{tag}": 1, "=" * size: 2, ">" * size + f" m{tag}": 3}
+    hunks, part = [], None
+    for line in r.stdout.decode("utf-8", "replace").replace("\r\n", "\n").split("\n"):
+        k = marks.get(line)
+        if k == 0 and part is None:
+            part = ([], [], [])
+            at = 0
+        elif part is not None and k == at + 1:
+            at = k
+            if k == 3:
+                hunks.append(part)
+                part = None
+        elif part is not None:
+            part[at].append(line)
+    return hunks
+
+
 def merge_text(current: bytes, base: bytes, mine: bytes) -> bytes | None:
     """Three-way merge of a page (git merge-file, bytes both ways): None if the changes overlap or touch,
     including lines both sides added at the same spot (git can't tell two log entries from two contradictory
@@ -1226,12 +1341,23 @@ def merge_text(current: bytes, base: bytes, mine: bytes) -> bytes | None:
     return r.stdout if r.returncode == 0 else None
 
 
+LIST_ITEM = re.compile(r"\s*([-*+]|\d+[.)])\s")
+TABLE_ROW = re.compile(r"\s*\|")
+
+
 def append_text(text: str, add: str, heading: str | None = None) -> str:
+    return append_at(text, add, heading)[0]
+
+
+def append_at(text: str, add: str, heading: str | None = None) -> tuple[str, int, list[str]]:
     """`add` on the lines after the last non-blank line of the page or of the section under `heading`. Start
-    `add` with a blank line to set it apart (a new paragraph); without one it continues a list, table or log."""
+    `add` with a blank line to begin a new paragraph of prose; without one it continues a list, table or log.
+    A blank line between a list item and another, or a table row and another, is dropped: in a table it would
+    end the table, in a list it would space the list out. Only the last non-blank line is looked at, so a list
+    that ends in a wrapped continuation line keeps the blank line."""
     nl = "\r" if line_endings(text) == "crlf" else ""
     add = add.replace("\r\n", "\n")
-    lines = ([""] if add.startswith("\n") else []) + add.strip("\n").split("\n")
+    lines = add.strip("\n").split("\n")
     rows = text.split("\n")
     lo, hi = section_span(text, heading) if heading else (1, len(rows))
     k = hi - 1
@@ -1239,9 +1365,13 @@ def append_text(text: str, add: str, heading: str | None = None) -> str:
         k -= 1
     if not heading and k == 0 and not rows[0].strip():
         k = -1                                           # an empty page
+    last = rows[k].rstrip("\r") if k >= 0 else ""
+    joins = any(p.match(last) and p.match(lines[0]) for p in (LIST_ITEM, TABLE_ROW))
+    if add.startswith("\n") and not joins:
+        lines = [""] + lines
     rows[k + 1:k + 1] = [line + nl for line in lines]
     out = "\n".join(rows)
-    return out if out.endswith("\n") else out + nl + "\n"
+    return (out if out.endswith("\n") else out + nl + "\n"), k + 2, lines   # the first added line, 1-based
 
 
 # ---- search index -----------------------------------------------------------------------------------------------

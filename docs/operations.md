@@ -209,7 +209,7 @@ installed once on the organisation, so a new repo needs no keys or per-store sec
 - **One writing instance per store.** Two instances can write to one repo safely (every push is checked against
   the remote, and a lost race is redone), but each serves reads and search from its own clone, which catches up
   only at its sync (`WS_SYNC_SECONDS`): a page written on one is missing on the other for up to that long. A
-  missing page's error says when the instance last synced.
+  missing page's error says when the instance last synced, once it has pulled commits it didn't make.
 - **`/data` on a Docker-managed volume, not a host bind mount** on Docker Desktop (Windows, macOS): the host
   file share makes git and SQLite many times slower (one store of about 16,000 pages: first sync 15 minutes and
   calls of 1.4 to 33 s on a Windows bind mount; 14 s and about 0.3 s on a volume). A new volume belongs to the

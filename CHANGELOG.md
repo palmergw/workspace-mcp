@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+- **`append` takes the revision the agent read, and lists what others added since.** With no revision to check,
+  two agents that each read a list, found their entry missing and appended both landed; the stale-revision refusal
+  used to catch this by accident. Given `revision`, `append` still never refuses, but the result's `added_since`
+  lists the non-blank lines others added to that section (or the page) in between, up to 20 (`added_since_more`
+  counts the rest; the latest are kept, as they sit nearest the new line), with a `check` telling the agent to
+  remove its line if one already says the same, and `remove_mine`, a ready edit that removes it (scoped by line,
+  so an exact repeat doesn't match twice). An agent's
+  own back-to-back appends list nothing; a revision that isn't a recent version says so (`added_since_unknown`).
+  The server can't spot duplicates itself: they are usually worded differently.
+- **A blank line between list items or table rows is dropped on append.** The hint "start with a blank line for a
+  new paragraph" led agents to append "\n- item" to a list, spacing it out, or "\n| row |" to a table, ending the
+  table. The hint now says it is for prose only, and when the section ends in a list item or table row and the text
+  starts with one, the blank line is dropped.
+- **An edit that only adds lines next to others' additions is told so, not "overlaps".** Two edits that each
+  insert a row after the same line still can't be merged (git can't tell which goes first), but the refusal
+  called it an overlap with "the text you are changing". When every conflicting part is lines both sides added
+  at one place (decided from the merge's own conflicts, so the same `verified` bump on both sides or edits
+  elsewhere on the page don't change it), it now says so, lists the lines the others added there (up to 10), so
+  the agent can see whether its row is already there without re-reading, and points to `append=`. A real
+  overlap keeps the old message.
+- **A read of a path without its folder is served** when exactly one page has that path inside a folder
+  (`incidents.md` → `team/incidents.md`): the result's `path` is the full one, `resolved_from` the one given, and
+  a note says to use the full path to edit. Writes, and reads with more than one match or only the same name in
+  another folder, are still refused with "Did you mean". Missing paths were the most common refusal.
+- **The missing-page error mentions the last sync only once others write.** "Last synced N s ago" is shown only
+  after this instance has pulled commits it didn't make; for the only writer it was noise.
+- **Run labels with spaces are normalised, not refused.** Characters a label can't hold become `-`, repeats
+  collapse, and the label is cut to 56 characters: "A6 ticket 42" is stored as `A6-ticket-42`. The same input
+  always gives the same label, a run ID's `~abc123` suffix is kept, and `history(run=)` and `revert` normalise it
+  too. Refused only when no letter or
+  digit is left.
+
 ## 2.5.0 (2026-12-12)
 
 - **Edits to other parts of a page merge instead of being refused.** A page's revision is the hash of the whole
