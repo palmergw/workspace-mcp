@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.8.1 (2026-12-13)
 
 - **A log is decided by the page, not by a line starting with a date** (a 2.8.0 regression). An index whose table
   starts with a Date column got "this is a log ... Do nothing" on every row (20 of 20), so a second filer's
