@@ -34,7 +34,7 @@ volume is only a cache that git can rebuild.
 | `search` | Ranked keyword search with one hit per page. Pages that contain every query word rank first, rare words weigh most, and each hit says which query words it `matched` and which it is `missing`. Filters by store, folder, frontmatter fields (a value, a list, a date range), change date and `links_to` (backlinks, from relative links and `[[wikilinks]]`). With filters and no words, it looks a page up by a field such as an ID or alias |
 | `read` | A whole page, one section (`heading=`) or lines (`lines='40-80'`), with a `revision` |
 | `list` | Files under a folder, with titles, sizes and dates |
-| `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit; `append=` adds lines at the end of a page or section and never conflicts (a revision is optional: given one, it lists what others added since); `unappend=` removes what one append added, with no revision |
+| `edit` | Replaces exact text, given the revision you read. `edits=[...]` applies several changes as one commit; `append=` adds lines at the end of a page or section and never conflicts (a revision is optional: given one, it lists what others added since); `unappend=` removes what one of your appends added, with no revision or path |
 | `create`, `delete` | Adds or removes a page; `create` with `files=[...]` adds up to 500 pages in one commit |
 | `history` | Recent commits by page, author or run |
 | `revert` | Undoes commits or a whole run as one new commit |

@@ -86,7 +86,8 @@ servers may be connected too, each with its own stores: search the one whose sto
   revision you read, not old/new: it never conflicts. `added_since` in the result lists lines added before
   yours since you read. Keep the earliest copy: only if one of those says what yours says, remove yours with
   `edit` unappend='<its append_id>' (no revision). Never remove other agents' lines, or yours because of a line
-  added after it. `create` adds a file. Never write secret values; name where a secret lives instead.
+  added after it. Appended lines stay in the order they landed; don't move them. `create` adds a file. Never
+  write secret values; name where a secret lives instead.
 - Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
   `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
   nothing until they merge it. Give the user the link it returns.
@@ -1011,7 +1012,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         prose). Give append the revision you read: the result's `added_since` lists lines others added to that
         section before yours (`similar`: those sharing an identifier or most words with yours). Keep the earliest
         copy: only if one says what yours says, remove yours with unappend='<append_id>' (the result's), which
-        needs no revision and never conflicts; never remove others' lines. `run`: your
+        needs no revision or path and never conflicts; never remove others' lines. Appended lines stay in the
+        order they landed; don't move them. `run`: your
         task's run ID (or a label on your first write). old_string/new_string and old_text/new_text are accepted
         as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
         size budget. propose=true: don't change the page; open a pull request with the change for the store's

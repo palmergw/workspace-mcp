@@ -536,6 +536,8 @@ class Store:
         """A path inside the store that is a regular .md file or doesn't exist yet. Nothing along it may be a
         symlink: a store repo is written by people the service doesn't vouch for, and a link could point at the
         service's own environment or keys."""
+        if not path or not str(path).strip():
+            raise StoreError("give the path of the page (e.g. 'notes/page.md')")
         p = PurePosixPath(path.strip().lstrip("/"))
         if not str(p) or str(p) == "." or p.is_absolute() or ".." in p.parts or p.parts[0] == ".git" \
                 or p.suffix != ".md":
@@ -1154,24 +1156,32 @@ class Store:
                              f"revision); none shares an identifier or most words with yours, so do nothing unless "
                              f"one clearly says the same. ")
                             + f"Keep the earliest copy: only if one of them says what your line says, remove yours "
-                              f"with edit unappend='{r['append_id']}' (no revision needed). Never remove other "
-                              f"agents' lines, and never remove yours because of a line added after it: its author "
-                              f"removes theirs. Otherwise do nothing.")
+                              f"with edit path='{rel}' unappend='{r['append_id']}' (no revision needed). Never "
+                              f"remove other agents' lines, and never remove yours because of a line added after "
+                              f"it: its author removes theirs. Otherwise do nothing.")
                 return r
             return self._attempts(write)
 
-    def unappend(self, who: Identity, path: str, append_id: str, review: str | None = None) -> dict:
-        """Remove the lines an append added, wherever they now sit (git blame follows them), with no revision:
-        others' changes around them don't conflict. Already gone: nothing to do; changed by someone: refused."""
-        rel = self.rel(path)
-        self.require_write(rel)
+    def unappend(self, who: Identity, path: str | None, append_id: str, review: str | None = None) -> dict:
+        """Remove the lines the caller's own append added, wherever they now sit (git blame follows them), with
+        no revision: others' changes around them don't conflict. Already gone: nothing to do; changed by
+        someone: refused. Without `path`, the page is the one the append went to (an append touches one page)."""
         m = re.fullmatch(r"\s*([0-9a-f]{7,40}):(\d+)-(\d+)\s*", append_id or "")
         if not m or not 1 <= int(m[2]) <= int(m[3]):
             raise StoreError("unappend takes the append_id an append returned, like 'a1b2c3d4e5f6:12-13'")
         first, last = int(m[2]), int(m[3])
+        commit = self._full(m[1])
+        subject, author = self.git("log", "-1", "--format=%s%x1f%an", commit).strip().split("\x1f")
+        page_of = re.fullmatch(r"Append to (.+?\.md)(?: \(.*\))?", subject)
+        if not page_of:
+            raise StoreError(f"{m[1]} is not an append: give the append_id an append returned")
+        rel = self.rel(path or page_of[1])
+        self.require_write(rel)
+        if author != who.name:
+            raise StoreError(f"those lines were appended by {author}, not you; unappend removes only your own "
+                             f"appends. Never remove other agents' lines.")
         with self.lock:
             def write():
-                commit = self._full(m[1])
                 added = self._appended(rel, commit)
                 content = [o for o in range(first, last + 1) if added.get(o, "").strip()]
                 if not content or any(o not in added for o in range(first, last + 1)):

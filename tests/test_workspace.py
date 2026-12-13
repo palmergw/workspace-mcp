@@ -299,7 +299,7 @@ def test_append_with_a_revision_lists_what_others_added_since(env):
     assert r["added_since"] == [] and "check" not in r
     svc.t_edit(OWNER, "ws", "notes/dup.md", "y\n", "y2\n", rev(ws, "notes/dup.md"))   # another section: not listed
     r = svc.t_edit(a2, "ws", "notes/dup.md", append="- Beta, reworded", heading="Known", revision=r0)
-    assert r["added_since"] == ["- beta"] and "remove yours with edit unappend=" in r["check"]
+    assert r["added_since"] == ["- beta"] and "remove yours with edit path='notes/dup.md' unappend=" in r["check"]
     assert r["similar"] == [] and "remove_mine_if_duplicate" not in r and r["append_id"] == f"{r['commit']}:7-7"
     assert r["check"].endswith("Otherwise do nothing.") and "Keep the earliest copy" in r["check"]
     svc.t_edit(a2, "ws", "notes/dup.md", unappend=r["append_id"])     # one word in common: the agent judges
@@ -337,8 +337,11 @@ def test_unappend_removes_exactly_the_appended_lines_wherever_they_now_sit(env):
     assert r["added_since"] == ["- same"] and r["similar"] == ["- same"]
     svc.t_edit(a2, "ws", "notes/rep.md", append="- after", heading="List")           # right next to it
     svc.t_edit(a3, "ws", "notes/rep.md", "- a\n", "- a\n- first\n", rev(ws, "notes/rep.md"))   # shifts it down
-    u = svc.t_edit(AGENT, "ws", "notes/rep.md", unappend=r["append_id"])            # the second '- same' only
-    assert u["removed"] == 1 and u["commit"]
+    assert f"edit path='notes/rep.md' unappend='{r['append_id']}'" in r["check"]
+    with pytest.raises(StoreError, match="appended by agent-test, not you; unappend removes only your own"):
+        svc.t_edit(a2, "ws", "notes/rep.md", unappend=r["append_id"])              # someone else's append
+    u = svc.t_edit(AGENT, "ws", None, unappend=r["append_id"])     # no path: the page the append went to
+    assert u["removed"] == 1 and u["commit"] and u["path"] == "notes/rep.md"
     assert ws.read_raw("notes/rep.md")[0] == "# R\n\n## List\n\n- a\n- first\n- same\n- after\n\n## Next\n\nx\n"
     again = svc.t_edit(AGENT, "ws", "notes/rep.md", unappend=r["append_id"])
     assert again["removed"] == 0 and again["unchanged"].startswith("already removed by agent-test (commit ")
@@ -349,7 +352,7 @@ def test_unappend_removes_exactly_the_appended_lines_wherever_they_now_sit(env):
     with pytest.raises(StoreError, match="is not lines an append added"):
         svc.t_edit(OWNER, "ws", "notes/rep.md", unappend=f"{p['commit']}:1-1")
     created = svc.t_create(OWNER, "ws", "notes/made.md", "# M\n\n- a\n")             # not an append: refused
-    with pytest.raises(StoreError, match="is not lines an append added to notes/made.md"):
+    with pytest.raises(StoreError, match="is not an append: give the append_id"):
         svc.t_edit(OWNER, "ws", "notes/made.md", unappend=f"{created['commit']}:3-3")
     for bad in ("nope", "abc:0-1", "abcdef1:3-2"):
         with pytest.raises(StoreError, match="unappend takes the append_id"):
@@ -413,6 +416,14 @@ def test_similar_lines_hint():
     assert similar_lines(["- Same"], ["- same", "- other"]) == ["- same"]
     assert similar_lines(["| ABC0000007 | open | platform team | 2026-12-13 |"],          # other item, same words
                          ["| ABC0000009 | open | platform team | 2026-12-13 |"]) == []
+
+
+def test_a_write_without_a_path_is_refused_clearly(env):
+    svc = env["svc"]
+    for call in (lambda: svc.t_edit(AGENT, "ws", None, "a", "b", "0" * 40),
+                 lambda: svc.t_edit(AGENT, "ws", None, append="- x")):
+        with pytest.raises(StoreError, match="give the path of the page"):
+            call()
 
 
 def test_an_edit_others_already_made_says_so_instead_of_no_change(env):

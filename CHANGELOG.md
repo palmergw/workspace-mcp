@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **`unappend` needs no path.** An append touches one page, which its commit names, so `unappend` finds it from
+  the id. `edit` without a path crashed with "internal error in edit" (a smaller model retried 5 times); every
+  write without a path now refuses with "give the path of the page". `check` spells out the whole call
+  (`edit path='<page>' unappend='<id>'`).
+- **`unappend` removes only your own appends.** Another author's append is refused: "those lines were appended
+  by X, not you; ... Never remove other agents' lines." The author is the caller's identity, so agents sharing
+  one token are not told apart; a person can still edit any line out.
+- The instructions add: appended lines stay in the order they landed; don't move them. (An agent unappended and
+  re-appended its row to put it last, leaving the item without a row for 2 s.)
+
 ## 2.7.0 (2026-12-13)
 
 - **`edit` with `unappend=<append_id>` removes exactly what one append added**, wherever those lines now sit
