@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.9.2 (2026-12-14)
 
 - **The earliest copy of a duplicate, and a log line, can't be unappended** (a 2.9.0 regression). Shortening
   the instructions dropped "never remove yours because of a line added after it; never remove a log line",
