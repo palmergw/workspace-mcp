@@ -36,6 +36,8 @@ Config (environment):
   WS_RULES_DELIVERY    where stores' rules reach agents: instructions, first-call or both (default both). Some
                        clients drop server instructions (see docs/operations.md), so by default the rules also
                        come back with each caller and client's first tool call
+  WS_TOOLS             all (default) or read: only stores, search, read and list, for deployments or agents
+                       that never write (fewer tool definitions for clients to load on every turn)
 
 Server instructions = BASE_INSTRUCTIONS + one block per store from its store.yaml (purpose, conventions, rules).
 A 'full' store's block carries the '## Must' sections of its conventions and rules pages; a 'summary' store gets
@@ -45,7 +47,7 @@ Rebuilt after every sync and write, so a change reaches new clients within WS_SY
 """
 from __future__ import annotations
 
-import argparse, base64, dataclasses, getpass, json, logging, os, re, secrets, subprocess, sys, threading, time, \
+import argparse, base64, contextvars, dataclasses, getpass, json, logging, os, re, secrets, subprocess, sys, threading, time, \
     urllib.parse
 from pathlib import Path
 from typing import Callable
@@ -54,7 +56,7 @@ import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from . import __version__
@@ -66,39 +68,57 @@ log = logging.getLogger("workspace-mcp")
 audit = logging.getLogger("workspace-mcp.audit")
 VERSION = __version__
 
-BASE_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions.
-Stores are git repos of markdown. `stores` lists this server's stores with kind (workspace = writable, mirror =
-read-only), protected folders, size class, purpose, and where its conventions and rules live. Other knowledge
-servers may be connected too, each with its own stores: search the one whose stores cover the topic. Tools take
-`store=`; a server with one store uses it when you leave store out.
-- Find: `search` (ranked keywords; plain words are fine, "quoted phrases" too; pages with every word first,
-  and each hit lists the words it `matched` and is `missing`). One hit per page. Narrow with
-  `stores`, `path` (a folder), `filters` (frontmatter: a value, a list, or {"after": .., "before": ..}) and
-  `changed_after`/`changed_before`. With no `stores`, it searches the default ones. To look a page up by a field
-  (an ID, number or alias), give `filters` and no words.
-- Read: `read` a whole file, one section (heading=) or a line range (lines='40-80'). Note the revision.
-- Links: results carry `url` (that revision, at that spot) and `url_latest`. Give people the link when you point
-  them at a page, instead of pasting the page. When a person gives you a link (or store:path#Heading), pass it
-  as `url` to read or edit: it opens the page at that section or those lines.
-- Change: `edit` replaces exact text that must occur once (narrow with heading= or lines=), and needs the
-  revision you read. Several changes to one page: one `edit` with `edits=[{old, new}, ...]`. If others changed
-  other parts of the page since, your edit is merged; if they changed the same text, re-read and redo. To add
-  lines to a log, list or table, use `edit` with append='<lines>' (heading= for the end of a section) and the
-  revision you read, not old/new: it never conflicts. `added_since` in the result lists lines added before
-  yours since you read. Keep the earliest copy: only if one of those says what yours says, remove yours with
-  `edit` unappend='<its append_id>' (no revision). Never remove other agents' lines, or yours because of a line
-  added after it. Log entries are never duplicates of each other: never remove a log line. Appended lines stay
-  in the order they landed; don't move them. `create` adds a file. Never
-  write secret values; name where a secret lives instead.
-- Propose: protected pages (a store's rules, conventions, handbook/) can't be changed directly. Send the same
-  `edit`, `create` or `delete` with propose=true: it opens a pull request for the store's owners and changes
-  nothing until they merge it. Give the user the link it returns.
-- Run: on your first write in a task pass a short `run` label (e.g. 'kuma-monitors'); the result returns the
-  run ID (label~abc123). Pass that exact ID as `run` on every later write in the task.
-- Undo your own work: `revert` with `commits` (the ones your writes returned) or `run`. `history` finds others'.
-- Ask a person to look: changes apply at once and are undone with revert, not reviewed first. When one needs a
-  person's eyes, pass review='<one line: what to check>' on create or edit; it is listed by `reviews` with a
-  link to the run's changes until someone marks it done. Give the user that link."""
+READ_INSTRUCTIONS = """Knowledge for agents and people: facts, state and why, gotchas, runbooks, decisions, in stores (git
+repos of markdown). `stores` lists them: kind (workspace = writable, mirror = read-only), purpose, protected
+folders, and where each store's conventions and rules live.
+Other knowledge servers may be connected too, each with its own stores. Tools take `store=`; with one store
+served, leave it out.
+- Find: `search` with plain words or "quoted phrases"; one hit per page, best first. To look a page up by a
+  field (an ID, an alias), give `filters` and no words.
+- Read: `read` a page, a section (heading=) or lines (lines='40-80'), and note its revision. Results carry
+  `url`: give people the link rather than pasting the page. A link a person gives you goes in `url=`."""
+
+WRITE_INSTRUCTIONS = """
+- Change: `edit` replaces exact text (old, new) in the revision you read; others' changes elsewhere on the page
+  are merged. To add to a log, list or table, use `edit` append='<lines>' with the revision you read: it never
+  conflicts, and its result says what to check. `create` adds a page. Never remove other agents' lines. Never
+  write a secret value; name where it lives.
+- Protected pages (rules, conventions, handbook/): send the same call with propose=true; it opens a pull
+  request. Give the user its link.
+- Run: pass a short `run` label on your first write in a task, then the run ID it returns (label~abc123) on
+  every later write. `revert` undoes your commits or run; `history` shows others'."""
+
+BASE_INSTRUCTIONS = READ_INSTRUCTIONS + WRITE_INSTRUCTIONS
+UNKNOWN_ARGS: contextvars.ContextVar = contextvars.ContextVar("unknown_args", default=None)
+TOOL_SETS = ("all", "read")             # WS_TOOLS: 'read' offers only stores, search, read and list
+WRITE_TOOLS = ("edit", "create", "delete", "reviews", "history", "revert")
+
+
+def slim_schema(schema: dict) -> dict:
+    """A tool's input schema as advertised, without what costs tokens and tells a model nothing: titles, and
+    the null branch and `default: null` of optional parameters. Arguments are still validated against the
+    function's own model, so a null still works."""
+    def walk(x, props=False):
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        if not isinstance(x, dict):
+            return x
+        if props:                                    # parameter names: keep every key ('title' could be one)
+            return {k: walk(v) for k, v in x.items()}
+        out = {k: walk(v, k in ("properties", "$defs")) for k, v in x.items()
+               if not (k == "title" and isinstance(v, str))}
+        alts = out.get("anyOf")
+        if isinstance(alts, list) and {"type": "null"} in alts:
+            rest = [a for a in alts if a != {"type": "null"}]
+            del out["anyOf"]
+            if len(rest) == 1 and not set(rest[0]) & set(out):
+                out.update(rest[0])
+            else:
+                out["anyOf"] = rest
+            if "default" in out and out["default"] is None:
+                del out["default"]
+        return out
+    return walk(schema)
 
 GUIDANCE_HEADER = """Stores, and what each asks of you. A store's page conventions apply when you write pages there. Its
 operating rules apply whenever you act on the systems or topics it covers (its purpose), whether or not you write
@@ -129,14 +149,15 @@ def instance_line(instance: str) -> str:
 
 
 def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, delivery: str = "both",
-             instance: str = "default") -> tuple[str, dict[str, dict], dict[str, str], set[str]]:
+             instance: str = "default", base: str = BASE_INSTRUCTIONS
+             ) -> tuple[str, dict[str, dict], dict[str, str], set[str]]:
     """The instruction text, a per-store status for `stores`, per store the rules text to return in a tool
     result, and the stores whose rules go with a caller's first call of any tool (the full stores, unless
     delivery is 'instructions'). A summary store's rules go with the first call that names it. A guidance page
     is served only from its '## Must' section, which is capped at max_chars; the service never writes guidance
     pages (they are protected), so no caller can write its own rules."""
     blocks, status, rules_text, first_call = [], {}, {}, set()
-    used = len(BASE_INSTRUCTIONS) + len(GUIDANCE_HEADER) + len(instance_line(instance)) + 2
+    used = len(base) + len(GUIDANCE_HEADER) + len(instance_line(instance)) + 2
     for name, s in stores.items():
         try:
             m = s.manifest()
@@ -194,7 +215,7 @@ def guidance(stores: dict[str, Store], max_chars: int, total_max: int = 12000, d
         status[name] = st
         blocks.append(block)
         used += len(block) + 1
-    text = BASE_INSTRUCTIONS + "\n\n" + instance_line(instance) + \
+    text = base + "\n\n" + instance_line(instance) + \
         ("\n\n" + GUIDANCE_HEADER + "\n" + "\n".join(blocks) if blocks else "")
     return text, status, rules_text, first_call
 
@@ -244,7 +265,10 @@ class Service:
                  registry: Callable[[], list[StoreSpec]] | None = None, rules_delivery: str = "both",
                  client_caps: list[tuple[str, int]] | None = None, local_user: str | None = None,
                  instance: str = "default", callers: Callable[[], dict[str, str]] | None = None,
-                 local_email: str = "", search_workers: int = 0):
+                 local_email: str = "", search_workers: int = 0, tools: str = "all"):
+        if tools not in TOOL_SETS:
+            raise ValueError(f"tools must be one of {', '.join(TOOL_SETS)}, not {tools!r}")
+        self.tools = tools                 # 'read': only stores, search, read, list are offered
         self.stores = stores
         self.auth = auth if isinstance(auth, Auth) else Auth(tokens=dict(auth))
         self.max_chars, self.large_files, self.must_chars = max_chars, large_files, must_chars
@@ -257,7 +281,8 @@ class Service:
         if rules_delivery not in RULES_DELIVERY:
             raise ValueError(f"rules delivery must be one of {', '.join(RULES_DELIVERY)}, not {rules_delivery!r}")
         self.rules_delivery = rules_delivery
-        self.instructions, self.guidance_status, self.rules_text = BASE_INSTRUCTIONS, {}, {}
+        self.base_instructions = BASE_INSTRUCTIONS if tools == "all" else READ_INSTRUCTIONS
+        self.instructions, self.guidance_status, self.rules_text = self.base_instructions, {}, {}
         self.first_call_rules: set[str] = set()
         self.on_instructions = None         # set by build_mcp: pushes new text to the MCP server
         self.first_sync_done = False        # until then /healthz and /status answer 503 "syncing"
@@ -483,7 +508,8 @@ class Service:
 
     def _refresh_guidance(self):
         text, self.guidance_status, self.rules_text, self.first_call_rules = guidance(
-            {n: s for n, s in self.stores.items() if self.ready(s)}, self.must_chars, self.instructions_max, self.rules_delivery, self.instance)
+            {n: s for n, s in self.stores.items() if self.ready(s)}, self.must_chars, self.instructions_max, self.rules_delivery, self.instance,
+            self.base_instructions)
         if text != self.instructions:
             self.instructions = text
             log.info("instructions rebuilt (%d chars)", len(text))
@@ -884,33 +910,20 @@ class Service:
 
 
 class NewPage(BaseModel):
-    """One page inside create's `files`."""
+    # One page inside create's `files`. No docstring or field descriptions: they'd go into the advertised
+    # schema, which clients load on every turn, and the tool's description already says it.
     model_config = ConfigDict(extra="forbid")
-    path: str = Field(description="relative .md path")
-    content: str = Field(description="the page, frontmatter first")
+    path: str                          # relative .md path
+    content: str                       # the page, frontmatter first
 
 
 class Replacement(BaseModel):
-    """One exact-text replacement inside edit's `edits`."""
+    # One exact-text replacement inside edit's `edits` (see NewPage on why there is no docstring).
     model_config = ConfigDict(extra="forbid")
-    old: str = Field(description="exact text to replace; must occur once in the scope")
-    new: str = Field(description="replacement text ('' deletes)")
-    heading: str | None = Field(None, description="limit the match to this section")
-    lines: str | None = Field(None, description="limit the match to this line range, e.g. '40-80'")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _aliases(cls, v):
-        if isinstance(v, dict):
-            v = dict(v)
-            for alias, real in (("old_string", "old"), ("old_text", "old"), ("new_string", "new"), ("new_text", "new")):
-                if alias in v and real not in v:
-                    v[real] = v.pop(alias)
-        return v
-
-
-def _first(*vals):
-    return next((v for v in vals if v is not None), None)
+    old: str                           # exact text to replace; must occur once in the scope
+    new: str                           # replacement text ('' deletes)
+    heading: str | None = None         # limit the match to this section
+    lines: str | None = None           # limit the match to this line range, e.g. '40-80'
 
 
 def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
@@ -921,6 +934,7 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     # SDK 2.3 reads the low-level server's instructions on every initialize and server/discover, so replacing
     # the attribute reaches new clients without a restart. No public setter exists; a test guards this.
     svc.on_instructions = lambda text: setattr(mcp._lowlevel_server, "instructions", text)
+    write_tool = mcp.tool if svc.tools == "all" else (lambda *a, **k: (lambda f: f))
 
     def run_tool(ctx, tool, fn, *a, label=None, store=None, path=None, key=None, names=None, **k):
         """key: wrap a list result as {key: result}. Every result may carry store_rules (see with_rules): the
@@ -929,6 +943,10 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         t0, who, r, err = time.monotonic(), None, None, ""
         try:
             who = svc.identity(ctx)
+            if unknown := UNKNOWN_ARGS.get():
+                names_, takes = unknown
+                raise StoreError(f"unknown argument{'s' * (len(names_) > 1)} {', '.join(map(repr, names_))}; "
+                                 f"{tool} takes: {', '.join(takes)}")
             if label and not who.run:          # a gateway's header (used as is) wins over the agent's label
                 who = dataclasses.replace(who, run=svc.resolve_run(label, who))
             r = fn(who, *a, **k)
@@ -966,10 +984,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
 
     @mcp.tool()
     def stores(ctx: Context) -> dict:
-        """List this server's stores (other knowledge servers you are connected to have their own): kind
-        (workspace = writable, mirror = read-only), whether it is writable, protected folders (changed only by pull
-        request), whether it is searched by default, file count, size class, purpose, and its conventions and
-        rules pages. Small stores may be cloned and grepped; search large ones here."""
+        """List this server's stores: kind, whether writable, protected folders, searched by default, size,
+        purpose, and its conventions and rules pages."""
         r = run_tool(ctx, "stores", svc.t_stores, key="stores")
         return {"instance": svc.instance, "note": instance_line(svc.instance), **r}
 
@@ -977,116 +993,101 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
     def search(ctx: Context, query: str = "", stores: list[str] | None = None,
                filters: dict[str, str | list[str] | dict[str, str]] | None = None, path: str | None = None,
                changed_after: str | None = None, changed_before: str | None = None, limit: int = 10,
-               links_to: str | None = None, filter: dict[str, str | list[str] | dict[str, str]] | None = None
+               links_to: str | None = None
                ) -> dict:
-        """Ranked keyword search over this server's stores. Plain questions work: a page needn't have every word,
-        but pages that have all of them (anywhere on the page) rank first, rare words count most, and words that
-        are in most pages barely count. Use "quoted phrases" for exact sequences and `a OR b` for alternatives.
-        One hit per page: the section with the most of the query, plus other matching sections in `also`;
-        `matched` lists the query words the page has and `missing` the telling ones it lacks, so open a page that
-        matches everything even if its title looks off. stores: which to search (default: the stores marked default). path: a folder prefix.
-        filters: frontmatter fields: {"status": "running"}, {"status": ["open", "blocked"]}, or a range
-        {"verified": {"before": "2026-10-01"}}. changed_after / changed_before: dates (YYYY-MM-DD) of the last
-        commit. links_to: a page's path: only pages that link to it (backlinks, by relative link or [[wikilink]]).
-        query may be empty when you narrow otherwise: filters alone look a page up by a field, e.g.
-        filters={"number": "S-1042"} or {"aliases": "vpn"}, with no words to guess; matches come newest first.
-        Returns store, path, heading, line range, snippet, revision, changed date and `url`."""
-        return run_tool(ctx, "search", svc.t_search, query, stores, {**(filter or {}), **(filters or {})} or None,
+        """Ranked keyword search: plain words, "quoted phrases", `a OR b`. One hit per page (best section;
+        others in `also`), with the query words it `matched` and is `missing`. Narrow with stores (default: the
+        default ones), path (a folder), filters (frontmatter: {"status": "open"}, a list of values, or
+        {"verified": {"before": "2026-10-01"}}), changed_after/changed_before (YYYY-MM-DD), links_to (pages
+        linking to that path). filters with no query looks a page up by a field."""
+        return run_tool(ctx, "search", svc.t_search, query, stores, filters or None,
                         limit, path, changed_after, changed_before, links_to, key="hits", names=stores)
 
     @mcp.tool()
     def read(ctx: Context, store: str | None = None, path: str | None = None, heading: str | None = None,
-             lines: str | None = None, url: str | None = None, ref: str | None = None) -> dict:
-        """Read a file with line numbers: whole, one section (heading='Runbooks', includes its sub-sections), a
-        line range (lines='40-80', '120-' to the end, '-15' the first 15, or '82' for one line), or both (the
-        lines within that section). Instead of store and path, url= takes a link a person pasted (to a page in a
-        served store, with #L40-L80 or #heading) or the short form store:path#Heading; ref= is the same. Returns the revision to pass to edit or delete, and `url` / `url_latest`:
-        links a person can open at that spot. A path given without its folder (incidents.md for
-        team/incidents.md) is served when only one page matches; the result's `path` is the full one to edit."""
-        return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, url or ref, store=store, path=path)
+             lines: str | None = None, url: str | None = None) -> dict:
+        """Read a page with line numbers: whole, a section (heading=, with its sub-sections), lines ('40-80',
+        '120-', '-15'), or both. url= takes a pasted link or store:path#Heading instead of store and path. Returns
+        the revision for edit and delete, and `url` links."""
+        return run_tool(ctx, "read", svc.t_read, store, path, heading, lines, url, store=store, path=path)
 
     @mcp.tool(name="list")
     def list_files(ctx: Context, store: str | None = None, prefix: str = "") -> dict:
-        """List files in a store (optionally under a path prefix): path, title, bytes, date last changed."""
+        """List pages (optionally under a path prefix): path, title, bytes, last changed."""
         return run_tool(ctx, "list", svc.t_list, store, prefix, store=store, path=prefix or None, key="files")
 
-    @mcp.tool()
+    @write_tool()
     def edit(ctx: Context, revision: str = "", store: str | None = None, path: str | None = None,
              old: str | None = None, new: str | None = None,
              heading: str | None = None, lines: str | None = None, edits: list[Replacement] | None = None,
-             run: str | None = None, old_string: str | None = None, new_string: str | None = None,
-             old_text: str | None = None, new_text: str | None = None, propose: bool = False,
-             url: str | None = None, ref: str | None = None, review: str | None = None,
+             run: str | None = None, propose: bool = False, url: str | None = None, review: str | None = None,
              append: str | None = None, unappend: str | None = None, remove_others: bool = False) -> dict:
-        """Replace exact text. `old` must occur exactly once, whitespace included, in the file or in the scope you
-        give: the section under `heading`, or a line range from read (lines='40-80'). Quote raw text, without
-        read's line numbers. For several changes to one page, send them together as edits=[{old, new, heading?,
-        lines?}, ...]: applied in order as one commit, and if any fails nothing is saved. `revision` is what read
-        returned; if someone changed other parts of the file since, the edit is merged with theirs (the result
-        says `merged`); if they changed the same lines or lines next to them, it is refused: re-read and redo. append='<lines>': add
-        lines at the end of the page, or of the section under `heading`, never refused for a conflict (logs,
-        lists, table rows; they continue the list or table; start with a blank line only for a new paragraph of
-        prose). Give append the revision you read: the result's `added_since` lists lines others added to that
-        section before yours (`similar`: those sharing an identifier or most words with yours). Keep the earliest
-        copy: only if one says what yours says, remove yours with unappend='<append_id>' (the result's), which
-        needs no revision or path and never conflicts; never remove others' lines, and never a log line (each is
-        its own entry). Appended lines stay in the order they landed; don't move them. An edit that deletes lines
-        another author appended in the last 10 minutes is refused; remove_others=true is for a person tidying up.
-        `run`: your task's run ID (or a label on your first write). old_string/new_string and old_text/new_text
-        are accepted as names for old/new. Returns the new revision, commit and run ID, and a warning if the page is over its
-        size budget. propose=true: don't change the page; open a pull request with the change for the store's
-        owners (the only way to change a protected page) and return its link. url= (or ref=): a link a person
-        pasted, instead of store and path; its #heading or #L40-L80 narrows the match. review='<what to check>':
-        ask a person to look at this run's changes (listed by `reviews`, with a link)."""
-        return run_tool(ctx, "edit", svc.t_edit, store, path, _first(old, old_string, old_text),
-                        _first(new, new_string, new_text), revision, heading, lines, edits, propose, url or ref,
+        """Change a page you read. old/new: replace exact text that occurs once (narrow with heading= or
+        lines=); edits=[{old, new, heading?, lines?}] for several in one commit. revision: from read; others'
+        changes elsewhere since are merged, changes to the same lines are refused (re-read and redo).
+        append='<lines>': add to the end of the page or of the section under heading= (logs, lists, tables);
+        give the revision you read and follow the result's `check`. unappend='<append_id>': remove what one of
+        your appends added. url=: a pasted link instead of store and path. run: on your first write in a task a
+        short label ('fix-mqtt'), then the run ID that returns (fix-mqtt~a1b2c3) on every later write.
+        propose=true: open a pull request instead (protected pages). review='<what to check>': ask a person to
+        look."""
+        return run_tool(ctx, "edit", svc.t_edit, store, path, old, new, revision, heading, lines, edits, propose, url,
                         review, append, unappend, remove_others, label=run, store=store, path=path)
 
-    @mcp.tool()
+    @write_tool()
     def create(ctx: Context, store: str | None = None, path: str | None = None, content: str | None = None, run: str | None = None,
                propose: bool = False, review: str | None = None, files: list[NewPage] | None = None) -> dict:
-        """Create a new .md file (refused if it exists). Start with frontmatter (title, type, status, verified)
-        and a '## Status' section if it tracks something that changes. `run`: your task's run ID (or a label on
-        your first write). propose=true: open a pull request instead (needed under a protected folder).
-        review='<what to check>': ask a person to look at this run's changes (listed by `reviews`).
-        files=[{path, content}, ...] (up to 500): create many pages as one commit, e.g. an import; pages that can't
-        be created are listed in `refused` with the reason."""
+        """Create a page (refused if it exists), frontmatter first (title, type, status, verified).
+        files=[{path, content}, ...]: many pages in one commit. run, propose, review: as in edit."""
         return run_tool(ctx, "create", svc.t_create, store, path, content, propose, review, files, label=run,
                         store=store, path=path)
 
-    @mcp.tool()
+    @write_tool()
     def delete(ctx: Context, path: str, revision: str, store: str | None = None, run: str | None = None,
                propose: bool = False, remove_others: bool = False) -> dict:
-        """Delete a file you have read (revision from read). It stays in history and can be reverted.
-        propose=true: open a pull request instead. Refused while the page holds lines another author appended
-        in the last 10 minutes; remove_others=true is for a person deleting it on purpose."""
+        """Delete a page you read (revision from read). It stays in history and can be reverted.
+        propose=true: open a pull request instead."""
         return run_tool(ctx, "delete", svc.t_delete, store, path, revision, propose, remove_others, label=run,
                         store=store, path=path)
 
-    @mcp.tool()
+    @write_tool()
     def reviews(ctx: Context, store: str | None = None, done: str | None = None) -> dict:
-        """What people are asked to look at in a store: open review requests (writes made with review=), each
-        with who asked, what to check, the pages and a link to the changes; and open proposals (propose/*
-        branches) with their pull request links. done='<key>': mark that request reviewed (recorded as you)."""
+        """Open review requests (writes made with review=) and proposals, with links. done='<key>': mark
+        one reviewed."""
         return run_tool(ctx, "reviews", svc.t_reviews, store, done, store=store)
 
-    @mcp.tool()
+    @write_tool()
     def history(ctx: Context, store: str | None = None, path: str | None = None, author: str | None = None,
                 run: str | None = None, session: str | None = None, limit: int = 20) -> dict:
-        """Recent commits, newest first: who, which client, when, summary, run ID, session (older clients only).
-        Filter by path, author, run (an ID, or a label to see every run ID issued from it) or session."""
+        """Recent commits, newest first: who, client, when, summary, run ID. Filter by path, author, run
+        or session."""
         return run_tool(ctx, "history", svc.t_history, store, path, author, session, limit, run, store=store,
                         path=path, key="commits")
 
-    @mcp.tool()
+    @write_tool()
     def revert(ctx: Context, store: str | None = None, commits: list[str] | None = None, run: str | None = None,
                commit: str | None = None, since: str | None = None, session: str | None = None) -> dict:
-        """Undo work as one new commit. Give exactly one of: `commits` (e.g. the ones your writes returned);
-        `run` (every commit of that run ID); `commit` (one); `since` (that commit and every later one by the
-        same author and client, which may include another session's); `session` (older clients). All or nothing:
-        if later edits conflict, nothing changes. Returns the commits undone."""
+        """Undo as one new commit. Give one of: commits (ones your writes returned), run (every commit of
+        a run ID), commit, since (that commit and later ones by the same author and client), session. All or
+        nothing."""
         return run_tool(ctx, "revert", svc.t_revert, store, commit, since, session, commits, run, store=store)
 
+    for t in mcp._tool_manager.list_tools():       # the SDK has no public setter; a test guards this
+        t.parameters = slim_schema(t.parameters)
+
+    # The SDK drops arguments a tool doesn't take, without a word: `filter` for `filters` ran an unfiltered
+    # search, `revison` lost the revision. Note them here; run_tool refuses the call, so it is audited too.
+    call_tool = mcp.call_tool
+
+    async def call_tool_checked(name, arguments, context=None):
+        t = mcp._tool_manager.get_tool(name)
+        unknown = sorted(set(arguments or {}) - set(t.fn_metadata.arg_model.model_fields)) if t else []
+        token = UNKNOWN_ARGS.set((unknown, list(t.parameters.get("properties", {}))) if unknown else None)
+        try:
+            return await call_tool(name, arguments, context)
+        finally:
+            UNKNOWN_ARGS.reset(token)
+    mcp.call_tool = call_tool_checked
     return mcp
 
 
@@ -1252,6 +1253,9 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
     delivery = os.environ.get("WS_RULES_DELIVERY", "both").strip().lower()
     if delivery not in RULES_DELIVERY:
         raise SystemExit(f"WS_RULES_DELIVERY must be one of {', '.join(RULES_DELIVERY)}, not {delivery!r}")
+    tools = os.environ.get("WS_TOOLS", "all").strip().lower() or "all"
+    if tools not in TOOL_SETS:
+        raise SystemExit(f"WS_TOOLS must be one of {', '.join(TOOL_SETS)}, not {tools!r}")
     try:
         caps = parse_client_caps(os.environ.get("WS_MAX_CHARS_CLIENT", ""))
     except ValueError as e:
@@ -1267,7 +1271,8 @@ def from_env(stdio: bool = False) -> tuple[Service, list[str]]:
                   local_user=author[0] if stdio else None, local_email=author[1] if stdio else "",
                   instance=instance, callers=callers,
                   search_workers=int(os.environ.get("WS_SEARCH_WORKERS") or
-                                     (0 if stdio else min(8, os.cpu_count() or 1))))
+                                     (0 if stdio else min(8, os.cpu_count() or 1))),
+                  tools=tools)
     return svc, hosts
 
 

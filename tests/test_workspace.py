@@ -1953,7 +1953,7 @@ def test_search_by_filters_alone(env):
         svc.t_search(AGENT, "x")
 
 
-def test_search_tool_takes_filter_as_an_alias(env):
+def test_search_refuses_filter_for_filters(env):
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
     server, base = serve(env["svc"])
@@ -1961,9 +1961,12 @@ def test_search_tool_takes_filter_as_an_alias(env):
         async def go():
             http = httpx.AsyncClient(headers={"Authorization": "Bearer tok-agent"}, timeout=30)
             async with Client(streamable_http_client(base + "/mcp", http_client=http)) as c:
-                r = await c.call_tool("search", {"filter": {"type": "service"}})
-                return r.is_error, json.loads(r.content[0].text)
-        err, out = asyncio.run(go())
+                slip = await c.call_tool("search", {"filter": {"type": "service"}})   # refused, not run unfiltered
+                r = await c.call_tool("search", {"filters": {"type": "service"}})
+                return slip, r.is_error, json.loads(r.content[0].text)
+        slip, err, out = asyncio.run(go())
+        assert slip.is_error and "unknown argument 'filter'; search takes: query, stores, filters," in \
+            slip.content[0].text
         assert not err and [h["path"] for h in out["hits"]] == ["notes/traefik.md"]
     finally:
         server.should_exit = True
@@ -2102,14 +2105,20 @@ def test_mcp_over_http(env, mode, caplog):
             names = {t.name for t in (await s.list_tools()).tools}
             assert names == {"stores", "search", "read", "list", "edit", "create", "delete", "history", "revert",
                              "reviews"}
+            edit_schema = next(t for t in (await s.list_tools()).tools if t.name == "edit").input_schema
+            assert "old" in edit_schema["properties"] and "old_string" not in edit_schema["properties"]
             got = await s.call_tool("read", {"store": "ws", "path": "notes/mqtt.md", "heading": "Status"})
             rv = json.loads(got.content[0].text)["revision"]
             e = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old_string": "listens on 1883",
-                                           "new_string": "listens on 1883/tcp", "revision": rv, "run": "agent-run-1"})
+                                           "new_string": "listens on 1883/tcp", "revison": rv})
+            assert e.is_error and ("unknown arguments 'new_string', 'old_string', 'revison'; edit takes: revision, "
+                                   "store, path, old, new") in e.content[0].text   # refused, not dropped
+            e = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "old": "listens on 1883",
+                                           "new": "listens on 1883/tcp", "revision": rv, "run": "agent-run-1"})
             assert not e.is_error, e.content
             rv2 = json.loads(e.content[0].text)["revision"]
             e2 = await s.call_tool("edit", {"store": "ws", "path": "notes/mqtt.md", "revision": rv2, "edits": [
-                {"old_text": "Mosquitto", "new_text": "Eclipse Mosquitto"}, {"old": "ingress VIP", "new": "VIP"}]})
+                {"old": "Mosquitto", "new": "Eclipse Mosquitto"}, {"old": "ingress VIP", "new": "VIP"}]})
             assert not e2.is_error, e2.content
             hits = await s.call_tool("search", {"query": "mosquitto ingress", "filters": {"status": ["running"]}})
             assert json.loads(hits.content[0].text)["hits"][0]["path"] == "notes/mqtt.md"
@@ -2145,6 +2154,8 @@ def test_mcp_over_http(env, mode, caplog):
         assert via[0] == via[1] == via[3] == "alice@corp.example|gw" and via[2].startswith("owner@")
     lines = [json.loads(r.getMessage()) for r in caplog.records if r.name == "workspace-mcp.audit"]
     edits = [l for l in lines if l["tool"] == "edit"]
+    assert not edits[0]["ok"] and edits[0]["error"].startswith("unknown arguments")      # audited like any refusal
+    edits = edits[1:]
     assert edits[0]["ok"] and edits[0]["store"] == "ws" and edits[0]["path"] == "notes/mqtt.md" and edits[0]["commit"]
     assert not edits[-1]["ok"] and "protected" in edits[-1]["error"]
     search = [l for l in lines if l["tool"] == "search"][0]
@@ -2693,3 +2704,27 @@ def test_the_store_template_matches_the_documented_store_yaml():
     template = yaml.safe_load((root / "provision/store-template/store.yaml").read_text())
     assert template["search"]["demote"] == documented["search"]["demote"]
     assert template["search"]["meta_fields"] == documented["search"]["meta_fields"]
+
+
+
+def test_tool_definitions_stay_small(env, monkeypatch):
+    """Clients that load every schema up front pay for the tool definitions on every turn (about 7,700 tokens
+    before 2.9). No aliases; a null optional parameter is still accepted."""
+    import asyncio
+    from workspace.server import BASE_INSTRUCTIONS, READ_INSTRUCTIONS, build_mcp, slim_schema
+    svc = env["svc"]
+    tools = asyncio.run(build_mcp(svc, ["localhost"]).list_tools())
+    dump = json.dumps([t.model_dump(exclude_none=True) for t in tools])
+    assert len(dump) < 6500 and len(BASE_INSTRUCTIONS) < 1700, (len(dump), len(BASE_INSTRUCTIONS))
+    assert '"title"' not in dump and '"type": "null"' not in dump
+    edit = next(t for t in tools if t.name == "edit")
+    assert slim_schema({"properties": {"title": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None,
+                                                 "title": "Title"}}}) == {"properties": {"title": {"type": "string"}}}
+    r = svc.t_read(AGENT, "ws", "notes/mqtt.md", None, None, None)       # what a null argument becomes
+    assert r["path"] == "notes/mqtt.md"
+    monkeypatch.setattr(svc, "tools", "read")                               # WS_TOOLS=read
+    names = {t.name for t in asyncio.run(build_mcp(svc, ["localhost"]).list_tools())}
+    assert names == {"stores", "search", "read", "list"}
+    assert "Change:" in BASE_INSTRUCTIONS and "Change:" not in READ_INSTRUCTIONS
+    with pytest.raises(ValueError, match="tools must be one of all, read"):
+        type(svc)(svc.stores, svc.auth, tools="none")

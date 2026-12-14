@@ -95,6 +95,7 @@ Environment variables (`from_env` in `workspace/server.py` has the full list):
 | `WS_MUST_MAX_CHARS` | 1500 | Cap on one `## Must` section |
 | `WS_INSTRUCTIONS_MAX_CHARS` | 12000 | Cap on the whole instruction text; stores past it are summarised |
 | `WS_RULES_DELIVERY` | `both` | Where stores' rules reach agents: `instructions`, `first-call` (in a tool result) or `both`. See [Server instructions](#server-instructions) |
+| `WS_TOOLS` | `all` | `read` offers only `stores`, `search`, `read` and `list` (and drops the writing part of the instructions): for deployments or agents that never write. Clients that load tool schemas up front pay for them on every turn: about 3,800 tokens for all tools, 1,900 for `read` (Claude Code, schemas loaded up front; about 700 and 400 where it defers them) |
 | `WS_LARGE_FILES` | 2000 | File count from which `stores` calls a store large (a placeholder; calibrate it) |
 
 ### store.yaml (in each store repo; changed by pull request)

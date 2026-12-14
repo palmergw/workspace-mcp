@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- **The tool definitions cost about half as much on every turn.** Clients that load tool schemas up front pay
+  for them on every turn whether or not the server is used. Measured in Claude Code as the first turn's input
+  tokens ("Reply with the single word ok"), with and without the server: 7,858 → 3,785 with schemas loaded up
+  front, 1,293 → 681 where it defers them. How:
+  - Tool descriptions say what an agent needs to choose and call the tool (2,359 characters, was 6,156); the
+    detailed rules live where they apply: the append result's `check`, and the refusals for conflicts,
+    others' fresh lines and protected pages, which already carried them. The server instructions are shorter
+    too (1,500 characters, was 3,300).
+  - Advertised schemas drop titles and the null branch and `default: null` of optional parameters.
+  - `WS_TOOLS=read` offers only `stores`, `search`, `read` and `list`, for deployments or agents that never
+    write: 1,924 tokens with schemas up front, 385 deferred.
+  - A read-and-write task (find, read, append, edit) with a small model made the same calls with no errors
+    before and after; with the shorter text it stopped passing a `run` label, so `edit` says how again, and
+    now every write carries the run ID. `edit` and `create` still return only revision, commit and run.
+- **No parameter aliases; an argument a tool doesn't take is refused.** `old_string`/`new_string`,
+  `old_text`/`new_text`, `ref` and `filter` are gone: they were guesses at what agents might send, with no
+  record of one being sent. The SDK dropped any other unknown argument without a word, so `filter` for `filters`
+  ran an unfiltered search and `revison` lost the revision. Now the call is refused and audited: "unknown
+  argument 'filter'; search takes: query, stores, filters, …", so a wrong name costs one retry and the error
+  teaches the right one. Clients that sent an alias get that error once.
+
 ## 2.8.5 (2026-12-13)
 
 - **The store template demotes archived pages too**, as the operations doc says (`status: [retired,
