@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.9.0 (2026-12-13)
 
 - **The tool definitions cost about half as much on every turn.** Clients that load tool schemas up front pay
   for them on every turn whether or not the server is used. Measured in Claude Code as the first turn's input
