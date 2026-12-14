@@ -1,0 +1,7 @@
+Metadata-Version: 2.4
+Name: workspace-mcp
+Version: 2.9.1
+Summary: Shared, versioned memory for AI agents: markdown stores in git behind one MCP service
+Requires-Python: >=3.11
+Requires-Dist: mcp==2.3.0
+Requires-Dist: pyyaml==6.0.2

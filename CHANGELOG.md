@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **The earliest copy of a duplicate, and a log line, can't be unappended** (a 2.9.0 regression). Shortening
+  the instructions dropped "never remove yours because of a line added after it; never remove a log line",
+  which then reached only an agent whose append already had a similar line before it. The first filer, seeing
+  a later copy on re-reading, removed its own line while the later filer removed theirs: 12 of 23 unappends in
+  the evaluation's runs (0 of 13 on 2.8.4), leaving an item with no row for 8–21 s or for good. Now `unappend`
+  is refused when every similar line on the page was added after the append (by git ancestry), saying the later
+  copies' authors remove theirs, and on a log page; `remove_others=true` is for a person tidying up. An append
+  with no similar line can still be removed by its author. The rule is back in the instructions and `edit`'s
+  description (about 230 characters).
+
 ## 2.9.1 (2026-12-13)
 
 - **An append needs no read.** `edit append=` never needed a revision, but the description told agents to

@@ -1279,10 +1279,13 @@ class Store:
                 return r
             return self._attempts(write)
 
-    def unappend(self, who: Identity, path: str | None, append_id: str, review: str | None = None) -> dict:
+    def unappend(self, who: Identity, path: str | None, append_id: str, review: str | None = None,
+                 remove_others: bool = False) -> dict:
         """Remove the lines the caller's own append added, wherever they now sit (git blame follows them), with
         no revision: others' changes around them don't conflict. Already gone: nothing to do; changed by
-        someone: refused. Without `path`, the page is the one the append went to (an append touches one page)."""
+        someone: refused. Without `path`, the page is the one the append went to (an append touches one page).
+        Refused on a log page, and when the lines are the earliest copy of a duplicate (every similar line on the
+        page came after them): the later copies' authors remove theirs. remove_others=true: a person tidying up."""
         m = re.fullmatch(r"\s*([0-9a-f]{7,40}):(\d+)-(\d+)\s*", append_id or "")
         if not m or not 1 <= int(m[2]) <= int(m[3]):
             raise StoreError("unappend takes the append_id an append returned, like 'a1b2c3d4e5f6:12-13'")
@@ -1317,6 +1320,8 @@ class Store:
                         return {"path": rel, "revision": current, "commit": None, "removed": 0, "unchanged": str(u)}
                     kept = len(drop)
                 gone = set(drop)
+                if not remove_others:
+                    self._keep_earliest(rel, commit, page, rows, gone)
                 rows = [r for i, r in enumerate(rows, 1) if i not in gone]
                 r = self._write_locked(who, rel, "\n".join(rows), current,
                                        f"Remove lines appended in {commit[:12]} from {rel}", review=review)
@@ -1326,6 +1331,31 @@ class Store:
                                  f"others and were left as they are")
                 return r
             return self._attempts(write)
+
+    def _keep_earliest(self, rel: str, commit: str, page: str, rows: list[str], gone: set[int]) -> None:
+        """Refuse removing an append that is a log entry, or the earliest copy of a duplicate: each similar line
+        on the page was added after it (its commit isn't an ancestor of the append's). Without that, the first
+        filer, seeing a later copy, removed its line while the later filer removed theirs, and neither was left."""
+        if self.is_log(rel, page):
+            raise StoreError(f"{rel} is a log: each line is its own entry, never a duplicate of another, so don't "
+                             f"remove yours. A person tidying up can send the same unappend with remove_others=true.")
+        mine = [rows[n - 1] for n in sorted(gone) if rows[n - 1].strip()]
+        others = {i: x for i, x in enumerate(rows, 1) if i not in gone and x.strip()}
+        alike = set(similar_lines(mine, list(others.values())))
+        at = [i for i, x in others.items() if x in alike]
+        if not at:
+            return                                       # no duplicate: removing it is the author's call
+        blame, by_line = self.git("blame", "--porcelain", "HEAD", "--", rel, check=False), {}
+        for h in map(BLAME_HEADER.fullmatch, blame.splitlines()):
+            if h:
+                by_line[int(h[3])] = h[1]
+        ancestor = lambda c: subprocess.run(["git", "-C", str(self.path), "merge-base", "--is-ancestor", c, commit],
+                                            capture_output=True).returncode == 0
+        if not any(c and c != commit and ancestor(c) for c in {by_line.get(i) for i in at}):
+            later = [others[i] for i in at][:3]
+            raise StoreError(f"your line is the earliest copy: {'; '.join(map(repr, later))} came after it. Keep "
+                             f"the earliest copy: their authors remove theirs, so leave yours. A person tidying up "
+                             f"can send the same unappend with remove_others=true.")
 
     def _appended(self, rel: str, commit: str) -> dict[int, str]:
         """{line number in `commit`'s version: text} of the lines `commit`, an append to `rel`, added."""

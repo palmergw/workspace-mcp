@@ -81,7 +81,8 @@ served, leave it out.
 WRITE_INSTRUCTIONS = """
 - Change: `edit` replaces exact text (old, new) in the revision you read; others' changes elsewhere on the page
   are merged. To add to a log, list or table, use `edit` append='<lines>': it needs no read and never
-  conflicts, and its result says what to check. `create` adds a page. Never remove other agents' lines. Never
+  conflicts, and its result says what to check. `create` adds a page. Never remove other agents' lines; of a
+  duplicate keep the earliest copy (remove yours only for a similar line added before it), and never a log line. Never
   write a secret value; name where it lives.
 - Protected pages (rules, conventions, handbook/): send the same call with propose=true; it opens a pull
   request. Give the user its link.
@@ -812,7 +813,8 @@ class Service:
                     "rev-parse", "--verify", "-q", f"{c[1]}^{{commit}}", check=False).strip()]
                 store = found[0] if len(found) == 1 else None
             s = self.store(store)
-            r = {"store": s.name, **self.written(s, lambda: s.unappend(who, path, unappend, review))}
+            r = {"store": s.name, **self.written(s, lambda: s.unappend(who, path, unappend, review,
+                                                                       bool(remove_others)))}
             return self.with_rules(who, [s.name], r)
         if append is not None:
             if url:
@@ -1027,7 +1029,8 @@ def build_mcp(svc: Service, allowed_hosts: list[str]) -> MCPServer:
         changes elsewhere since are merged, changes to the same lines are refused (re-read and redo).
         append='<lines>': add to the end of the page or of the section under heading= (logs, lists, tables);
         needs no read or revision, and never conflicts; follow the result's `check` if it has one. unappend='<append_id>': remove what one of
-        your appends added. url=: a pasted link instead of store and path. run: on your first write in a task a
+        your appends added, only when a similar line was added before it (keep the earliest copy), never a log
+        line. url=: a pasted link instead of store and path. run: on your first write in a task a
         short label ('fix-mqtt'), then the run ID that returns (fix-mqtt~a1b2c3) on every later write.
         propose=true: open a pull request instead (protected pages). review='<what to check>': ask a person to
         look."""

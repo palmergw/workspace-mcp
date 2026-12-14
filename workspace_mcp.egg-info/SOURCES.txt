@@ -1,0 +1,17 @@
+README.md
+pyproject.toml
+requirements.txt
+tests/test_provision.py
+tests/test_workspace.py
+workspace/__init__.py
+workspace/__main__.py
+workspace/auth.py
+workspace/cli.py
+workspace/registry.py
+workspace/server.py
+workspace/store.py
+workspace_mcp.egg-info/PKG-INFO
+workspace_mcp.egg-info/SOURCES.txt
+workspace_mcp.egg-info/dependency_links.txt
+workspace_mcp.egg-info/requires.txt
+workspace_mcp.egg-info/top_level.txt

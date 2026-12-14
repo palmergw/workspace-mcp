@@ -2750,3 +2750,26 @@ def test_append_without_a_read_still_finds_the_duplicate(env):
     svc.t_create(OWNER, "ws", "notes/events-log.md", "# Events\n\n- ITEM-500 filed\n")   # a log: never offered
     r = svc.t_edit(AGENT, "ws", "notes/events-log.md", append="- ITEM-500 filed")
     assert "similar" not in r and "check" not in r
+
+
+def test_the_earliest_copy_and_log_lines_cannot_be_unappended(env):
+    """2.9.x regression: the first filer re-read the page, saw a later copy of its line and unappended its own
+    while the later filer removed theirs, so neither copy was left (12 of 23 unappends). The service refuses."""
+    svc, ws = env["svc"], env["ws"]
+    a1, a2 = Identity("agent-1", "pytest"), Identity("agent-2", "pytest")
+    svc.t_create(OWNER, "ws", "notes/idx.md", "# Index\n\n- ITEM-1 older, unrelated\n")
+    first = svc.t_edit(a1, "ws", "notes/idx.md", append="- ITEM-7 export stalls on token rotation")
+    later = svc.t_edit(a2, "ws", "notes/idx.md", append="- ITEM-7 the export job stalls when the token rotates")
+    assert later["similar"] == ["- ITEM-7 export stalls on token rotation"]
+    with pytest.raises(StoreError, match=r"your line is the earliest copy: '- ITEM-7 the export job stalls"):
+        svc.t_edit(a1, "ws", "notes/idx.md", unappend=first["append_id"])
+    assert svc.t_edit(a2, "ws", "notes/idx.md", unappend=later["append_id"])["removed"] == 1   # the later goes
+    rows = [x for x in ws.read_raw("notes/idx.md")[0].splitlines() if "ITEM-7" in x]
+    assert rows == ["- ITEM-7 export stalls on token rotation"]                       # exactly one copy left
+    lone = svc.t_edit(a1, "ws", "notes/idx.md", append="- ITEM-8 nothing like it")      # no duplicate: author's call
+    assert svc.t_edit(a1, "ws", "notes/idx.md", unappend=lone["append_id"])["removed"] == 1
+    svc.t_create(OWNER, "ws", "notes/events-log.md", "# Events\n\n- start\n")            # a log line: never
+    e = svc.t_edit(a1, "ws", "notes/events-log.md", append="- 2026-12-14 A1 filed ITEM-7")
+    with pytest.raises(StoreError, match="is a log: each line is its own entry"):
+        svc.t_edit(a1, "ws", "notes/events-log.md", unappend=e["append_id"])
+    assert svc.t_edit(a1, "ws", "notes/events-log.md", unappend=e["append_id"], remove_others=True)["removed"] == 1
