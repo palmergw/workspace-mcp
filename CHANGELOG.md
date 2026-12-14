@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **An append needs no read.** `edit append=` never needed a revision, but the description told agents to
+  give the one they read, since that was the only way to get the duplicate check, so agents read whole pages
+  (on a 37 KB page the read cost far more than the append). Without a revision, the result now lists `similar`:
+  lines already in that section or page that share an identifier or most words with the new ones, with the
+  same keep-earliest `check` and `unappend` offer, so racing filers still keep exactly one copy. Given a
+  revision, it works as before (`added_since`, and `similar` among those). Log pages get neither. The tool
+  description and instructions now say an append needs no read or revision.
+
 ## 2.9.0 (2026-12-13)
 
 - **The tool definitions cost about half as much on every turn.** Clients that load tool schemas up front pay

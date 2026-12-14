@@ -378,10 +378,11 @@ def test_unappend_removes_exactly_the_appended_lines_wherever_they_now_sit(env):
         "already removed by owner")
 
 
+@pytest.mark.parametrize("read", [True, False], ids=["read", "no-read"])
 @pytest.mark.parametrize("same, order", [(False, 1), (True, 1), (True, -1)])
-def test_four_agents_filing_one_item_keep_exactly_the_earliest_copy(env, same, order):
+def test_four_agents_filing_one_item_keep_exactly_the_earliest_copy(env, same, order, read):
     """Round 11: with 4 agents racing on one item, following `check` leaves the first copy and only it, also when
-    the copies are identical (blame must still tell them apart)."""
+    the copies are identical (blame must still tell them apart). With or without having read the page."""
     svc, ws = env["svc"], env["ws"]
     svc.t_create(OWNER, "ws", "notes/idx.md", "# Index\n\n| id | what |\n|---|---|\n| ABC0000001 | old |\n")
     r0 = rev(ws, "notes/idx.md")
@@ -390,11 +391,11 @@ def test_four_agents_filing_one_item_keep_exactly_the_earliest_copy(env, same, o
     def one(i):
         results[i] = svc.t_edit(Identity(f"agent-{i}", "pytest"), "ws", "notes/idx.md",
                                 append="| ABC0012345 | filed |" if same else f"| ABC0012345 | filed by {i} |",
-                                revision=r0)
+                                revision=r0 if read else None)
     threads = [threading.Thread(target=one, args=(i,)) for i in range(4)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    first = [i for i, r in results.items() if not r["added_since"]]
+    first = [i for i, r in results.items() if not (r["added_since"] if read else r.get("similar"))]
     assert len(first) == 1 and "remove_mine_if_duplicate" not in results[first[0]]
     for i, r in sorted(results.items(), key=lambda kv: order * int(kv[1]["append_id"].split("-")[-1])):
         if r.get("remove_mine_if_duplicate"):
@@ -2728,3 +2729,24 @@ def test_tool_definitions_stay_small(env, monkeypatch):
     assert "Change:" in BASE_INSTRUCTIONS and "Change:" not in READ_INSTRUCTIONS
     with pytest.raises(ValueError, match="tools must be one of all, read"):
         type(svc)(svc.stores, svc.auth, tools="none")
+
+
+
+def test_append_without_a_read_still_finds_the_duplicate(env):
+    """An append needs no read: without a revision, `similar` compares with the lines already in the section,
+    so an agent that never read a 37 KB page still keeps the earliest copy."""
+    svc, ws = env["svc"], env["ws"]
+    rows = "".join(f"- ITEM-{i} filed, see [page](items/item-{i}.md)\n" for i in range(1, 400))
+    svc.t_create(OWNER, "ws", "notes/board.md", "# Board\n\n## Items\n\n" + rows + "\n## Other\n\nx\n")
+    a2 = Identity("agent-2", "pytest")
+    r = svc.t_edit(a2, "ws", "notes/board.md", append="- ITEM-500 filed, see [page](items/item-500.md)",
+                   heading="Items")
+    assert "similar" not in r and "check" not in r                      # nothing like it: nothing to do
+    r = svc.t_edit(AGENT, "ws", "notes/board.md", append="- ITEM-500 stalls on rotation", heading="Items")
+    assert r["similar"] == ["- ITEM-500 filed, see [page](items/item-500.md)"]
+    assert r["remove_mine_if_duplicate"] == r["append_id"] and r["check"].startswith("`similar` lists lines already")
+    u = svc.t_edit(AGENT, "ws", "notes/board.md", unappend=r["append_id"])
+    assert u["removed"] == 1 and ws.read_raw("notes/board.md")[0].count("ITEM-500") == 1
+    svc.t_create(OWNER, "ws", "notes/events-log.md", "# Events\n\n- ITEM-500 filed\n")   # a log: never offered
+    r = svc.t_edit(AGENT, "ws", "notes/events-log.md", append="- ITEM-500 filed")
+    assert "similar" not in r and "check" not in r

@@ -114,6 +114,19 @@ def sections(text: str) -> list[dict]:
     return [s for s in out if s["body"].strip() or s["heading"]]
 
 
+def section_lines(text: str, heading: str | None) -> list[str]:
+    """The lines of a page, or of the section under `heading` (its body, sub-sections included); [] if the page
+    has no such section."""
+    rows = text.replace("\r\n", "\n").split("\n")
+    if not heading:
+        return rows
+    try:
+        lo, hi = section_span(text, heading)
+    except StoreError:
+        return []
+    return rows[lo:hi]
+
+
 def section_span(text: str, heading: str) -> tuple[int, int]:
     """Lines (1-based, inclusive) of the section under `heading`, including its sub-sections."""
     secs = sections(text)
@@ -1211,9 +1224,10 @@ class Store:
     def append(self, who: Identity, path: str, text: str, heading: str | None = None,
                review: str | None = None, revision: str | None = None) -> dict:
         """Add lines at the end of the page, or of the section under `heading` (after its sub-sections). Needs
-        no revision and never conflicts: it goes onto the page as it is when the write runs. Given the revision
-        the caller read, the result also lists `added_since`: lines others added to that section in between, so
-        the caller can see whether one already says what its line says."""
+        no revision and no read, and never conflicts: it goes onto the page as it is when the write runs. Without
+        a revision, the result lists `similar`: lines already in that section that share an identifier or most
+        words with the new ones (a caller that didn't read can't know them). Given the revision the caller read,
+        it lists `added_since` instead: lines others added in between, and `similar` among those."""
         rel = self.rel(path)
         self.require_write(rel)
         if not (text or "").strip():
@@ -1222,10 +1236,22 @@ class Store:
             def write():
                 page, current = self.read_raw(rel)
                 since = self.added_since(rel, page, current, revision, heading, who) if revision else None
+                before = None if revision else section_lines(page, heading)
                 out, first, added = append_at(page, text, heading)
                 r = self._write_locked(who, rel, out, current,
                                        f"Append to {rel}" + (f" ({heading})" if heading else ""), review=review)
                 r["append_id"] = f"{r['commit']}:{first}-{first + len(added) - 1}"
+                if before is not None and not self.is_log(rel, page):
+                    sim = similar_lines([x for x in added if x.strip()], [x for x in before if x.strip()])
+                    if sim:
+                        where = "section" if heading else "page"
+                        r["similar"] = sim[-self.ADDED_SINCE_MAX:]
+                        r["remove_mine_if_duplicate"] = r["append_id"]
+                        r["check"] = (f"`similar` lists lines already in this {where} that share an identifier or "
+                                      f"most words with yours. Keep the earliest copy: only if one of them says what "
+                                      f"your line says, remove yours with edit path='{rel}' "
+                                      f"unappend='{r['append_id']}'. Never remove other agents' lines. Otherwise do "
+                                      f"nothing.")
                 if since is not None:
                     r.update(since)
                     mine = [x for x in added if x.strip()]
