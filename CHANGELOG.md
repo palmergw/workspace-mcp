@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.9.1 (2026-12-13)
 
 - **An append needs no read.** `edit append=` never needed a revision, but the description told agents to
   give the one they read, since that was the only way to get the duplicate check, so agents read whole pages
