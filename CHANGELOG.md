@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Build artifacts are no longer tracked.** 2.9.2's commit added `workspace_mcp.egg-info/` and `uv.lock` by
+  mistake; the tracked egg-info made `git pull` abort after `pip install -e .`. Both are removed and ignored
+  (the supported uv path runs with `--no-project`, so there is no lock). If your checkout lost its egg-info on
+  pulling this, run `pip install -e .` again.
+
 ## 2.9.2 (2026-12-14)
 
 - **The earliest copy of a duplicate, and a log line, can't be unappended** (a 2.9.0 regression). Shortening
